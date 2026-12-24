@@ -1,0 +1,520 @@
+/// Wasm binary decoder and compiler to a flat, branch-resolved code array.
+namespace bsandbox
+
+pub const VT_I32: u8 = 0x7f
+pub const VT_I64: u8 = 0x7e
+pub const VT_F32: u8 = 0x7d
+pub const VT_F64: u8 = 0x7c
+
+/// Why a module was rejected at load time.
+pub enum LoadError { Malformed, Unsupported, TooLarge }
+
+pub struct FuncType { params: Vec<u8>, results: Vec<u8> }
+pub struct Import { module: str, name: str, ty: u32 }
+pub struct Func { ty: u32, nlocals: u32, entry: u32, max_stack: u32 }
+pub struct Global { ty: u8, mutable: bool, init: u64 }
+pub struct Export { name: str, kind: u8, idx: u32 }
+pub struct DataSeg { offset: u64, bytes: Vec<u8> }
+
+pub struct Module {
+    types: Vec<FuncType>,
+    imports: Vec<Import>,
+    funcs: Vec<Func>,
+    globals: Vec<Global>,
+    exports: Vec<Export>,
+    data: Vec<DataSeg>,
+    table: Vec<u32>,
+    code: Vec<u32>,
+    has_mem: bool,
+    mem_min: u64,
+    mem_max: u64,
+    start: i64,
+}
+
+priv struct Reader { data: Vec<u8>, pos: u64 }
+
+priv fn Reader.eof(r: Reader) -> bool { r.pos >= r.data.len() }
+
+priv fn Reader.byte(mut r: Reader) -> u8 fails { LoadError } {
+    if r.pos >= r.data.len() { fail LoadError.Malformed }
+    let b = r.data[r.pos]
+    r.pos += 1
+    b
+}
+
+priv fn Reader.uleb(mut r: Reader) -> u64 fails { LoadError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    loop (i: u64 = 0) {
+        let b = r.byte()?
+        if shift < 64 { result = result | ((b & 0x7f).to_u64() << shift) }
+        shift += 7
+        if (b & 0x80) == 0 { break result }
+        if i >= 9 { fail LoadError.Malformed }
+        continue(i + 1)
+    }
+}
+
+priv fn Reader.u32v(mut r: Reader) -> u32 fails { LoadError } {
+    let v = r.uleb()?
+    if v > 0xffff_ffff { fail LoadError.Malformed }
+    v.to_u32()
+}
+
+priv fn Reader.sleb(mut r: Reader) -> i64 fails { LoadError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    loop (i: u64 = 0) {
+        let b = r.byte()?
+        if shift < 64 { result = result | ((b & 0x7f).to_u64() << shift) }
+        shift += 7
+        if (b & 0x80) == 0 {
+            if shift < 64 && (b & 0x40) != 0 { result = result | (0xffff_ffff_ffff_ffffu64 << shift) }
+            break result.to_i64()
+        }
+        if i >= 9 { fail LoadError.Malformed }
+        continue(i + 1)
+    }
+}
+
+priv fn Reader.name(mut r: Reader) -> str fails { LoadError } {
+    let n = r.u32v()?.to_u64()
+    if r.pos + n > r.data.len() { fail LoadError.Malformed }
+    let v: Vec<u8> = Vec.new()
+    for i in 0..n { v.push(r.data[r.pos + i]) }
+    r.pos += n
+    try { std.text.from_utf8(v)? } catch { std.Malformed { .. } => fail LoadError.Malformed }
+}
+
+priv struct Ctl {
+    kind: u8,
+    height: u64,
+    nparams: u64,
+    nres: u64,
+    start: u32,
+    fixups: Vec<u32>,
+    else_fix: i64,
+    dead: bool,
+}
+
+priv struct Fn {
+    code: Vec<u32>,
+    ctl: Vec<Ctl>,
+    h: u64,
+    maxh: u64,
+    nlocals: u64,
+}
+
+priv fn Fn.push(mut f: Fn, n: u64) {
+    f.h += n
+    if f.h > f.maxh { f.maxh = f.h }
+}
+
+priv fn Fn.pop(mut f: Fn, n: u64) fails { LoadError } {
+    let base = f.ctl[f.ctl.len() - 1].height
+    if f.h < base + n {
+        if f.ctl[f.ctl.len() - 1].dead { f.h = base } else { fail LoadError.Malformed }
+    } else {
+        f.h -= n
+    }
+}
+
+priv fn Fn.mark_dead(mut f: Fn) {
+    let i = f.ctl.len() - 1
+    f.ctl[i].dead = true
+    f.h = f.ctl[i].height
+}
+
+/// Branch target info for label depth `d`: (arity, absolute height from frame base).
+priv fn Fn.label(f: Fn, d: u64) -> (u64, u64, u64) fails { LoadError } {
+    if d >= f.ctl.len() { fail LoadError.Malformed }
+    let c = f.ctl.len() - 1 - d
+    let arity = if f.ctl[c].kind == 1 { f.ctl[c].nparams } else { f.ctl[c].nres }
+    (c, arity, f.nlocals + f.ctl[c].height)
+}
+
+/// Emit a branch to label depth d. Loops resolve immediately, others record a fixup.
+priv fn Fn.emit_target(mut f: Fn, d: u64) fails { LoadError } {
+    let (c, arity, height) = f.label(d)?
+    if !f.ctl[f.ctl.len() - 1].dead && f.h < f.ctl[f.ctl.len() - 1].height + arity { fail LoadError.Malformed }
+    if f.ctl[c].kind == 1 {
+        f.code.push(f.ctl[c].start)
+    } else {
+        let at = f.code.len().to_u32()
+        f.ctl[c].fixups.push(at)
+        f.code.push(0)
+    }
+    f.code.push(arity.to_u32())
+    f.code.push(height.to_u32())
+}
+
+priv fn read_blocktype(mut r: Reader, types: Vec<FuncType>) -> (u64, u64) fails { LoadError } {
+    if r.pos >= r.data.len() { fail LoadError.Malformed }
+    let b = r.data[r.pos]
+    if b == 0x40 { r.pos += 1; return (0, 0) }
+    if b == VT_I32 || b == VT_I64 { r.pos += 1; return (0, 1) }
+    if b == VT_F32 || b == VT_F64 { fail LoadError.Unsupported }
+    let idx = r.sleb()?
+    if idx < 0 || idx.to_u64() >= types.len() { fail LoadError.Malformed }
+    let t = idx.to_u64()
+    (types[t].params.len(), types[t].results.len())
+}
+
+priv fn const_expr(mut r: Reader, globals: Vec<Global>, want: u8) -> u64 fails { LoadError } {
+    let op = r.byte()?
+    if (op == 0x41 && want != VT_I32) || (op == 0x42 && want != VT_I64) { fail LoadError.Malformed }
+    let v: u64 = 0
+    if op == 0x41 { v = r.sleb()?.to_i32().to_u32().to_u64() }
+    else if op == 0x42 { v = r.sleb()?.to_u64() }
+    else { fail LoadError.Unsupported }
+    let e = r.byte()?
+    if e != 0x0b { fail LoadError.Malformed }
+    v
+}
+
+priv fn skip_limits_flag(mut r: Reader) -> (bool, u64, u64) fails { LoadError } {
+    let flag = r.byte()?
+    if flag > 1 { fail LoadError.Unsupported }
+    let mn = r.uleb()?
+    let mx: u64 = 0xffff_ffff
+    let has_max = (flag & 1) != 0
+    if has_max { mx = r.uleb()?; if mx < mn { fail LoadError.Malformed } }
+    (has_max, mn, mx)
+}
+
+priv fn compile_body(mut r: Reader, mut m: Module, k: u64) -> Func fails { LoadError } {
+    let ty = m.funcs[k].ty
+    let nimports = m.imports.len()
+    let size = r.u32v()?.to_u64()
+    let end = r.pos + size
+    if end > r.data.len() { fail LoadError.Malformed }
+    let ft_params = m.types[ty.to_u64()].params.len()
+    let ft_res = m.types[ty.to_u64()].results.len()
+    let nlocals = ft_params
+    let ngroups = r.u32v()?
+    for _ in 0..ngroups.to_u64() {
+        let n = r.u32v()?.to_u64()
+        let lt = r.byte()?
+        if lt != VT_I32 && lt != VT_I64 { fail LoadError.Unsupported }
+        nlocals += n
+        if nlocals > 50000 { fail LoadError.TooLarge }
+    }
+    let f = Fn { code: std.mem.take(mut m.code), ctl: Vec.new(), h: 0, maxh: 0, nlocals: nlocals }
+    let entry = f.code.len().to_u32()
+    f.ctl.push(Ctl { kind: 3, height: 0, nparams: 0, nres: ft_res, start: 0, fixups: Vec.new(), else_fix: -1, dead: false })
+    while f.ctl.len() > 0 {
+        if r.pos >= end { fail LoadError.Malformed }
+        let op = r.byte()?.to_u32()
+        if op == 0x00 { f.code.push(0x00); f.mark_dead() }
+        else if op == 0x01 { }
+        else if op == 0x02 || op == 0x03 || op == 0x04 {
+            let (np, nr) = read_blocktype(mut r, m.types)?
+            if op == 0x04 { f.pop(1)? }
+            f.pop(np)?
+            let base = f.h
+            let c = Ctl { kind: (op - 2).to_u8(), height: base, nparams: np, nres: nr, start: f.code.len().to_u32(), fixups: Vec.new(), else_fix: -1, dead: false }
+            if op == 0x04 {
+                f.code.push(0x04)
+                c.else_fix = f.code.len().to_i64()
+                f.code.push(0)
+            }
+            f.ctl.push(c)
+            f.push(np)
+        }
+        else if op == 0x05 {
+            let i = f.ctl.len() - 1
+            if f.ctl[i].kind != 2 || f.ctl[i].else_fix < 0 { fail LoadError.Malformed }
+            if (!f.ctl[i].dead && f.h != f.ctl[i].height + f.ctl[i].nres) || (f.ctl[i].dead && f.h > f.ctl[i].height + f.ctl[i].nres) { fail LoadError.Malformed }
+            // end of then-branch: jump over else
+            f.code.push(0x100)
+            let at = f.code.len().to_u32()
+            f.ctl[i].fixups.push(at)
+            f.code.push(0)
+            let ef = f.ctl[i].else_fix
+            f.code[ef.to_u64()] = f.code.len().to_u32()
+            f.ctl[i].else_fix = -1
+            f.h = f.ctl[i].height + f.ctl[i].nparams
+            f.ctl[i].dead = false
+            if f.h > f.maxh { f.maxh = f.h }
+        }
+        else if op == 0x0b {
+            let c = try { f.ctl.pop()? } catch { std.NotFound { .. } => fail LoadError.Malformed }
+            let here = f.code.len().to_u32()
+            if (!c.dead && f.h != c.height + c.nres) || (c.dead && f.h > c.height + c.nres) { fail LoadError.Malformed }
+            if c.kind == 2 && c.else_fix >= 0 && c.nparams != c.nres { fail LoadError.Malformed }
+            if c.kind == 3 {
+                f.code.push(0x0f)
+                f.code.push(c.nres.to_u32())
+            }
+            let tgt = if c.kind == 3 { here } else { here }
+            for fx in c.fixups { f.code[fx.to_u64()] = tgt }
+            if c.else_fix >= 0 { f.code[c.else_fix.to_u64()] = here }
+            f.h = c.height + c.nres
+            if f.h > f.maxh { f.maxh = f.h }
+            if c.kind == 3 {
+                // function end: fixups for branches to function label should target the return op
+                break
+            }
+        }
+        else if op == 0x0c {
+            let d = r.u32v()?.to_u64()
+            f.code.push(0x0c)
+            f.emit_target(d)?
+            f.mark_dead()
+        }
+        else if op == 0x0d {
+            let d = r.u32v()?.to_u64()
+            f.pop(1)?
+            f.code.push(0x0d)
+            f.emit_target(d)?
+        }
+        else if op == 0x0e {
+            let n = r.u32v()?.to_u64()
+            f.pop(1)?
+            f.code.push(0x0e)
+            f.code.push(n.to_u32())
+            let ar: i64 = -1
+            for _ in 0..n + 1 {
+                let d = r.u32v()?.to_u64()
+                let (_, a, _) = f.label(d)?
+                if ar >= 0 && ar.to_u64() != a { fail LoadError.Malformed }
+                ar = a.to_i64()
+                f.emit_target(d)?
+            }
+            f.mark_dead()
+        }
+        else if op == 0x0f {
+            if !f.ctl[f.ctl.len() - 1].dead && f.h < f.ctl[f.ctl.len() - 1].height + ft_res { fail LoadError.Malformed }
+            f.code.push(0x0f)
+            f.code.push(ft_res.to_u32())
+            f.mark_dead()
+        }
+        else if op == 0x10 {
+            let fi = r.u32v()?.to_u64()
+            let fty = call_type(m, fi, nimports)?
+            f.pop(m.types[fty].params.len())?
+            f.code.push(0x10)
+            f.code.push(fi.to_u32())
+            f.push(m.types[fty].results.len())
+        }
+        else if op == 0x11 {
+            let ti = r.u32v()?.to_u64()
+            if r.byte()? != 0 || m.table.len() == 0 { fail LoadError.Malformed }
+            if ti >= m.types.len() { fail LoadError.Malformed }
+            f.pop(1)?
+            f.pop(m.types[ti].params.len())?
+            f.code.push(0x11)
+            f.code.push(ti.to_u32())
+            f.push(m.types[ti].results.len())
+        }
+        else if op == 0x1a { f.pop(1)?; f.code.push(0x1a) }
+        else if op == 0x1b { f.pop(3)?; f.push(1); f.code.push(0x1b) }
+        else if op == 0x20 { let i = r.u32v()?; if i.to_u64() >= nlocals { fail LoadError.Malformed }; f.push(1); f.code.push(0x20); f.code.push(i) }
+        else if op == 0x21 { let i = r.u32v()?; if i.to_u64() >= nlocals { fail LoadError.Malformed }; f.pop(1)?; f.code.push(0x21); f.code.push(i) }
+        else if op == 0x22 { let i = r.u32v()?; if i.to_u64() >= nlocals { fail LoadError.Malformed }; f.pop(1)?; f.push(1); f.code.push(0x22); f.code.push(i) }
+        else if op == 0x23 { let i = r.u32v()?; if i.to_u64() >= m.globals.len() { fail LoadError.Malformed }; f.push(1); f.code.push(0x23); f.code.push(i) }
+        else if op == 0x24 { let i = r.u32v()?; if i.to_u64() >= m.globals.len() || !m.globals[i.to_u64()].mutable { fail LoadError.Malformed }; f.pop(1)?; f.code.push(0x24); f.code.push(i) }
+        else if op == 0x2a || op == 0x2b || op == 0x38 || op == 0x39 { fail LoadError.Unsupported }
+        else if op >= 0x28 && op <= 0x35 {
+            if !m.has_mem { fail LoadError.Malformed }
+            r.uleb()?
+            let off = r.u32v()?
+            f.pop(1)?; f.push(1)
+            f.code.push(op); f.code.push(off)
+        }
+        else if op >= 0x36 && op <= 0x3e {
+            if !m.has_mem { fail LoadError.Malformed }
+            r.uleb()?
+            let off = r.u32v()?
+            f.pop(2)?
+            f.code.push(op); f.code.push(off)
+        }
+        else if op == 0x3f { if !m.has_mem || r.byte()? != 0 { fail LoadError.Malformed }; f.push(1); f.code.push(0x3f) }
+        else if op == 0x40 { if !m.has_mem || r.byte()? != 0 { fail LoadError.Malformed }; f.pop(1)?; f.push(1); f.code.push(0x40) }
+        else if op == 0x41 { let v = r.sleb()?; f.push(1); f.code.push(0x41); f.code.push(v.to_i32().to_u32()) }
+        else if op == 0x42 { let v = r.sleb()?.to_u64(); f.push(1); f.code.push(0x42); f.code.push((v & 0xffff_ffff).to_u32()); f.code.push((v >> 32).to_u32()) }
+        else if op == 0x45 || op == 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b) || op == 0xa7 || op == 0xac || op == 0xad || (op >= 0xc0 && op <= 0xc4) {
+            f.pop(1)?; f.push(1); f.code.push(op)
+        }
+        else if (op >= 0x46 && op <= 0x4f) || (op >= 0x51 && op <= 0x5a) || (op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a) {
+            f.pop(2)?; f.push(1); f.code.push(op)
+        }
+        else { fail LoadError.Unsupported }
+    }
+    if r.pos != end { fail LoadError.Malformed }
+    if nlocals + f.maxh + 16 > STACK_SLOTS { fail LoadError.TooLarge }
+    m.code = std.mem.take(mut f.code)
+    Func { ty: ty, nlocals: nlocals.to_u32(), entry: entry, max_stack: f.maxh.to_u32() }
+}
+
+priv fn call_type(m: Module, fi: u64, nimports: u64) -> u64 fails { LoadError } {
+    if fi < nimports { return m.imports[fi].ty.to_u64() }
+    let k = fi - nimports
+    if k >= m.funcs.len() {
+        // forward reference: function section already read, so this is out of range
+        fail LoadError.Malformed
+    }
+    m.funcs[k].ty.to_u64()
+}
+
+/// Decode and compile a wasm binary.
+pub fn load(move bytes: Vec<u8>) -> Module fails { LoadError } {
+    if bytes.len() < 8 || bytes.len() > 16_777_216 { fail LoadError.Malformed }
+    let r = Reader { data: bytes, pos: 0 }
+    if r.data[0] != 0 || r.data[1] != 0x61 || r.data[2] != 0x73 || r.data[3] != 0x6d { fail LoadError.Malformed }
+    if r.data[4] != 1 || r.data[5] != 0 || r.data[6] != 0 || r.data[7] != 0 { fail LoadError.Malformed }
+    r.pos = 8
+    let m = Module { types: Vec.new(), imports: Vec.new(), funcs: Vec.new(), globals: Vec.new(), exports: Vec.new(),
+        data: Vec.new(), table: Vec.new(), code: Vec.new(), has_mem: false, mem_min: 0, mem_max: 0, start: -1 }
+    let ndefined: u64 = 0
+    let last_rank: u64 = 0
+    let seen: Vec<bool> = Vec.new()
+    for _ in 0..16 { seen.push(false) }
+    while !r.eof() {
+        let id = r.byte()?
+        let size = r.u32v()?.to_u64()
+        let end = r.pos + size
+        if end > r.data.len() { fail LoadError.Malformed }
+        if id != 0 {
+            if id > 12 { fail LoadError.Unsupported }
+            if seen[id.to_u64()] { fail LoadError.Malformed }
+            seen[id.to_u64()] = true
+            let rank: u64 = if id == 12 { 10 } else if id == 10 { 11 } else if id == 11 { 12 } else { id.to_u64() }
+            if rank <= last_rank { fail LoadError.Malformed }
+            last_rank = rank
+        }
+        if id == 1 {
+            let n = r.u32v()?.to_u64()
+            for _ in 0..n {
+                if r.byte()? != 0x60 { fail LoadError.Malformed }
+                let ft = FuncType { params: Vec.new(), results: Vec.new() }
+                let np = r.u32v()?.to_u64()
+                for _ in 0..np { let t = r.byte()?; if t != VT_I32 && t != VT_I64 { fail LoadError.Unsupported }; ft.params.push(t) }
+                let nr = r.u32v()?.to_u64()
+                for _ in 0..nr { let t = r.byte()?; if t != VT_I32 && t != VT_I64 { fail LoadError.Unsupported }; ft.results.push(t) }
+                m.types.push(ft)
+            }
+        } else if id == 2 {
+            let n = r.u32v()?.to_u64()
+            for _ in 0..n {
+                let mn = r.name()?
+                let nm = r.name()?
+                let kind = r.byte()?
+                if kind != 0 { fail LoadError.Unsupported }
+                let ti = r.u32v()?
+                if ti.to_u64() >= m.types.len() { fail LoadError.Malformed }
+                m.imports.push(Import { module: mn, name: nm, ty: ti })
+            }
+        } else if id == 3 {
+            let n = r.u32v()?.to_u64()
+            for _ in 0..n {
+                let ti = r.u32v()?
+                if ti.to_u64() >= m.types.len() { fail LoadError.Malformed }
+                m.funcs.push(Func { ty: ti, nlocals: 0, entry: 0, max_stack: 0 })
+            }
+        } else if id == 4 {
+            let n = r.u32v()?.to_u64()
+            if n > 1 { fail LoadError.Unsupported }
+            for _ in 0..n {
+                if r.byte()? != 0x70 { fail LoadError.Unsupported }
+                let (_, mn, _) = skip_limits_flag(mut r)?
+                if mn > 1_000_000 { fail LoadError.TooLarge }
+                for _ in 0..mn { m.table.push(0xffff_ffff) }
+            }
+        } else if id == 5 {
+            let n = r.u32v()?.to_u64()
+            if n > 1 { fail LoadError.Unsupported }
+            for _ in 0..n {
+                let (hm, mn, mx) = skip_limits_flag(mut r)?
+                m.has_mem = true
+                m.mem_min = mn
+                m.mem_max = if hm && mx < 65536 { mx } else { 65536 }
+                if mn > 65536 { fail LoadError.Malformed }
+            }
+        } else if id == 6 {
+            let n = r.u32v()?.to_u64()
+            for _ in 0..n {
+                let t = r.byte()?
+                if t != VT_I32 && t != VT_I64 { fail LoadError.Unsupported }
+                let mt = r.byte()?
+                if mt > 1 { fail LoadError.Malformed }
+                let v = const_expr(mut r, m.globals, t)?
+                m.globals.push(Global { ty: t, mutable: mt == 1, init: v })
+            }
+        } else if id == 7 {
+            let n = r.u32v()?.to_u64()
+            for _ in 0..n {
+                let nm = r.name()?
+                let kind = r.byte()?
+                let ix = r.u32v()?
+                m.exports.push(Export { name: nm, kind: kind, idx: ix })
+            }
+        } else if id == 8 {
+            fail LoadError.Unsupported
+        } else if id == 9 {
+            let n = r.u32v()?.to_u64()
+            for _ in 0..n {
+                let flag = r.u32v()?
+                if flag != 0 { fail LoadError.Unsupported }
+                let off = const_expr(mut r, m.globals, VT_I32)?
+                let cnt = r.u32v()?.to_u64()
+                if off > m.table.len() || cnt > m.table.len() - off { fail LoadError.Malformed }
+                for j in 0..cnt {
+                    let fi = r.u32v()?
+                    let at = off + j
+                    if fi.to_u64() >= m.imports.len() + m.funcs.len() { fail LoadError.Malformed }
+                    m.table[at] = fi
+                }
+            }
+        } else if id == 10 {
+            let n = r.u32v()?.to_u64()
+            if n != m.funcs.len() { fail LoadError.Malformed }
+            for k in 0..n {
+                let f = compile_body(mut r, mut m, k)?
+                m.funcs[k] = f
+            }
+        } else if id == 11 {
+            let n = r.u32v()?.to_u64()
+            for _ in 0..n {
+                let flag = r.u32v()?
+                if flag != 0 { fail LoadError.Unsupported }
+                let off = const_expr(mut r, m.globals, VT_I32)?
+                let len = r.u32v()?.to_u64()
+                if r.pos + len > r.data.len() { fail LoadError.Malformed }
+                let b: Vec<u8> = Vec.with_capacity(len)
+                for i in 0..len { b.push(r.data[r.pos + i]) }
+                r.pos += len
+                m.data.push(DataSeg { offset: off, bytes: b })
+            }
+        } else if id == 0 || id == 12 {
+            r.pos = end
+        } else {
+            fail LoadError.Unsupported
+        }
+        if r.pos != end { fail LoadError.Malformed }
+    }
+    if m.funcs.len() > 0 && !seen[10] { fail LoadError.Malformed }
+    let total = m.imports.len() + m.funcs.len()
+    for e in m.exports {
+        if e.kind == 0 && e.idx.to_u64() >= total { fail LoadError.Malformed }
+        if e.kind == 1 && (e.idx != 0 || m.table.len() == 0) { fail LoadError.Malformed }
+        if e.kind == 2 && (e.idx != 0 || !m.has_mem) { fail LoadError.Malformed }
+        if e.kind == 3 && e.idx.to_u64() >= m.globals.len() { fail LoadError.Malformed }
+        if e.kind > 3 { fail LoadError.Malformed }
+    }
+    for t in m.table { if t != 0xffff_ffff && t.to_u64() >= total { fail LoadError.Malformed } }
+    for im in m.imports { check_import(im, m.types)? }
+    m
+}
+
+/// Known WASI imports and their (param count, result count).
+priv fn check_import(im: Import, types: Vec<FuncType>) -> () fails { LoadError } {
+    if im.module != "wasi_snapshot_preview1" { fail LoadError.Unsupported }
+    let np = types[im.ty.to_u64()].params.len()
+    let nr = types[im.ty.to_u64()].results.len()
+    let n = im.name
+    let ok = (n == "fd_write" && np == 4 && nr == 1) || (n == "proc_exit" && np == 1 && nr == 0)
+        || ((n == "args_sizes_get" || n == "environ_sizes_get" || n == "args_get" || n == "environ_get" || n == "random_get") && np == 2 && nr == 1)
+        || (n == "clock_time_get" && np == 3 && nr == 1)
+    if !ok { fail LoadError.Unsupported }
+}

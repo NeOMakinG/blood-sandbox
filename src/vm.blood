@@ -1,0 +1,398 @@
+/// Interpreter and WASI host for compiled modules.
+namespace bsandbox
+
+pub const PAGE: u64 = 65536
+pub const STACK_SLOTS: u64 = 32768
+pub const MAX_DEPTH: u64 = 512
+
+pub enum Trap {
+    Unreachable, OutOfBounds, DivByZero, IntegerOverflow, Fuel, CallStack, BadCall,
+    Exit, Output, Unsupported, NoExport
+}
+
+/// Resource limits for one instance.
+pub struct Limits { fuel: u64, max_pages: u64, max_output: u64 }
+
+pub struct Instance {
+    m: Module,
+    mem: Vec<u8>,
+    globals: Vec<u64>,
+    stack: Vec<u64>,
+    frames: Vec<u32>,
+    limits: Limits,
+    fuel: u64,
+    out: std.bytes.Bytes,
+    exit_code: i32,
+    rng: u64,
+}
+
+pub fn Instance.new(move m: Module, move limits: Limits) -> Instance fails { LoadError } {
+    let mem: Vec<u8> = Vec.new()
+    if m.has_mem {
+        if m.mem_min > limits.max_pages { fail LoadError.TooLarge }
+        mem.resize_u8(m.mem_min * PAGE, 0)
+    }
+    let globals: Vec<u64> = Vec.new()
+    for g in m.globals { globals.push(g.init) }
+    for d in m.data {
+        if d.offset > mem.len() || d.bytes.len() > mem.len() - d.offset { fail LoadError.Malformed }
+        for i in 0..d.bytes.len() { mem[d.offset + i] = d.bytes[i] }
+    }
+    let stack: Vec<u64> = Vec.new()
+    for _ in 0..STACK_SLOTS { stack.push(0) }
+    Instance { m: m, mem: mem, globals: globals, stack: stack, frames: Vec.new(), fuel: limits.fuel, limits: limits,
+        out: std.bytes.Bytes.new(), exit_code: 0, rng: 0x9e37_79b9_7f4a_7c15 }
+}
+
+priv fn rd(inst: Instance, ea: u64, n: u64) -> u64 fails { Trap } {
+    if ea + n > inst.mem.len() { fail Trap.OutOfBounds }
+    let v: u64 = 0
+    for i in 0..n { v = v | (inst.mem[ea + i].to_u64() << (8 * i)) }
+    v
+}
+
+priv fn wr(mut inst: Instance, ea: u64, n: u64, v: u64) fails { Trap } {
+    if ea + n > inst.mem.len() { fail Trap.OutOfBounds }
+    for i in 0..n { inst.mem[ea + i] = (v >> (8 * i)).to_u8() }
+}
+
+priv fn sx(v: u64, bits: u64) -> u64 {
+    let sh = 64 - bits
+    ((v << sh).to_i64() >> sh.to_i64()).to_u64()
+}
+
+/// Call exported function `name` with raw args. Returns first result or 0.
+pub fn Instance.call(mut inst: Instance, name: str, args: [u64]) -> u64 fails { Trap } {
+    let fi: i64 = -1
+    for e in inst.m.exports { if fi < 0 && e.kind == 0 && e.name == name { fi = e.idx.to_i64() } }
+    if fi < 0 { fail Trap.NoExport }
+    inst.frames.clear()
+    if args.len() > 64 { fail Trap.BadCall }
+    for i in 0..args.len() { inst.stack[i] = args[i] }
+    run(mut inst, fi.to_u64(), args.len())?
+}
+
+/// Run function `fi`; arguments already at stack[0..nargs]. Returns result 0 (or 0).
+priv fn run(mut inst: Instance, fi: u64, nargs: u64) -> u64 fails { Trap } {
+    let nimp = inst.m.imports.len()
+    if fi < nimp { fail Trap.Unsupported }
+    let f0 = inst.m.funcs[fi - nimp]
+    if inst.m.types[f0.ty.to_u64()].params.len() != nargs { fail Trap.BadCall }
+    let fp: u64 = 0
+    let sp: u64 = f0.nlocals.to_u64()
+    for i in nargs..sp { inst.stack[i] = 0 }
+    let pc: u64 = f0.entry.to_u64()
+    let depth: u64 = 0
+    let cur_res = inst.m.types[f0.ty.to_u64()].results.len()
+    let running = true
+    let result: u64 = 0
+    while running {
+        let op = inst.m.code[pc]
+        pc += 1
+        match op {
+            0x00 => { fail Trap.Unreachable }
+            0x04 => {
+                sp -= 1
+                if (inst.stack[sp] & 0xffff_ffff) == 0 { pc = inst.m.code[pc].to_u64() } else { pc += 1 }
+            }
+            0x100 => { pc = inst.m.code[pc].to_u64() }
+            0x0c => {
+                if inst.fuel == 0 { fail Trap.Fuel }
+                inst.fuel -= 1
+                let arity = inst.m.code[pc + 1].to_u64()
+                let h = fp + inst.m.code[pc + 2].to_u64()
+                if sp - arity != h { for i in 0..arity { inst.stack[h + i] = inst.stack[sp - arity + i] } }
+                sp = h + arity
+                pc = inst.m.code[pc].to_u64()
+            }
+            0x0d => {
+                sp -= 1
+                if (inst.stack[sp] & 0xffff_ffff) != 0 {
+                    if inst.fuel == 0 { fail Trap.Fuel }
+                    inst.fuel -= 1
+                    let arity = inst.m.code[pc + 1].to_u64()
+                    let h = fp + inst.m.code[pc + 2].to_u64()
+                    if sp - arity != h { for i in 0..arity { inst.stack[h + i] = inst.stack[sp - arity + i] } }
+                    sp = h + arity
+                    pc = inst.m.code[pc].to_u64()
+                } else { pc += 3 }
+            }
+            0x0e => {
+                sp -= 1
+                let n = inst.m.code[pc].to_u64()
+                let i = inst.stack[sp] & 0xffff_ffff
+                let k = if i < n { i } else { n }
+                let at = pc + 1 + k * 3
+                if inst.fuel == 0 { fail Trap.Fuel }
+                inst.fuel -= 1
+                let arity = inst.m.code[at + 1].to_u64()
+                let h = fp + inst.m.code[at + 2].to_u64()
+                if sp - arity != h { for j in 0..arity { inst.stack[h + j] = inst.stack[sp - arity + j] } }
+                sp = h + arity
+                pc = inst.m.code[at].to_u64()
+            }
+            0x0f => {
+                let n = inst.m.code[pc].to_u64()
+                for i in 0..n { inst.stack[fp + i] = inst.stack[sp - n + i] }
+                if depth == 0 { result = if n > 0 { inst.stack[0] } else { 0 }; running = false }
+                else {
+                    sp = fp + n
+                    depth -= 1
+                    let k = inst.frames.len()
+                    pc = inst.frames[k - 2].to_u64()
+                    fp = inst.frames[k - 1].to_u64()
+                    inst.frames.truncate(k - 2)
+                }
+            }
+            0x10 | 0x11 => {
+                let ci: u64 = 0
+                if op == 0x10 {
+                    ci = inst.m.code[pc].to_u64()
+                } else {
+                    sp -= 1
+                    let ti = inst.m.code[pc].to_u64()
+                    let idx = inst.stack[sp] & 0xffff_ffff
+                    if idx >= inst.m.table.len() { fail Trap.OutOfBounds }
+                    let tf = inst.m.table[idx].to_u64()
+                    if tf == 0xffff_ffff { fail Trap.BadCall }
+                    let want = inst.m.types[ti]
+                    let have = if tf < nimp { inst.m.types[inst.m.imports[tf].ty.to_u64()] } else { inst.m.types[inst.m.funcs[tf - nimp].ty.to_u64()] }
+                    if want.params != have.params || want.results != have.results { fail Trap.BadCall }
+                    ci = tf
+                }
+                pc += 1
+                if ci < nimp {
+                    sp = host_call(mut inst, ci, sp)?
+                } else {
+                    if inst.fuel == 0 { fail Trap.Fuel }
+                    inst.fuel -= 1
+                    let cf = inst.m.funcs[ci - nimp]
+                    charge(mut inst, cf.nlocals.to_u64() / 16)?
+                    let np = inst.m.types[cf.ty.to_u64()].params.len()
+                    if depth >= MAX_DEPTH { fail Trap.CallStack }
+                    let nfp = sp - np
+                    if nfp + cf.nlocals.to_u64() + cf.max_stack.to_u64() + 8 > STACK_SLOTS { fail Trap.CallStack }
+                    inst.frames.push(pc.to_u32())
+                    inst.frames.push(fp.to_u32())
+                    depth += 1
+                    fp = nfp
+                    sp = fp + cf.nlocals.to_u64()
+                    for i in fp + np..sp { inst.stack[i] = 0 }
+                    pc = cf.entry.to_u64()
+                }
+            }
+            0x1a => { sp -= 1 }
+            0x1b => {
+                sp -= 2
+                if (inst.stack[sp + 1] & 0xffff_ffff) == 0 { inst.stack[sp - 1] = inst.stack[sp] }
+            }
+            0x20 => { inst.stack[sp] = inst.stack[fp + inst.m.code[pc].to_u64()]; sp += 1; pc += 1 }
+            0x21 => { sp -= 1; inst.stack[fp + inst.m.code[pc].to_u64()] = inst.stack[sp]; pc += 1 }
+            0x22 => { inst.stack[fp + inst.m.code[pc].to_u64()] = inst.stack[sp - 1]; pc += 1 }
+            0x23 => { inst.stack[sp] = inst.globals[inst.m.code[pc].to_u64()]; sp += 1; pc += 1 }
+            0x24 => { sp -= 1; inst.globals[inst.m.code[pc].to_u64()] = inst.stack[sp]; pc += 1 }
+            0x28 => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = rd(inst, ea, 4)?; pc += 1 }
+            0x29 => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = rd(inst, ea, 8)?; pc += 1 }
+            0x2c => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = sx(rd(inst, ea, 1)?, 8) & 0xffff_ffff; pc += 1 }
+            0x2d => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = rd(inst, ea, 1)?; pc += 1 }
+            0x2e => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = sx(rd(inst, ea, 2)?, 16) & 0xffff_ffff; pc += 1 }
+            0x2f => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = rd(inst, ea, 2)?; pc += 1 }
+            0x30 => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = sx(rd(inst, ea, 1)?, 8); pc += 1 }
+            0x31 => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = rd(inst, ea, 1)?; pc += 1 }
+            0x32 => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = sx(rd(inst, ea, 2)?, 16); pc += 1 }
+            0x33 => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = rd(inst, ea, 2)?; pc += 1 }
+            0x34 => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = sx(rd(inst, ea, 4)?, 32); pc += 1 }
+            0x35 => { let ea = (inst.stack[sp - 1] & 0xffff_ffff) + inst.m.code[pc].to_u64(); inst.stack[sp - 1] = rd(inst, ea, 4)?; pc += 1 }
+            0x36 => { sp -= 2; let ea = (inst.stack[sp] & 0xffff_ffff) + inst.m.code[pc].to_u64(); wr(mut inst, ea, 4, inst.stack[sp + 1])?; pc += 1 }
+            0x37 => { sp -= 2; let ea = (inst.stack[sp] & 0xffff_ffff) + inst.m.code[pc].to_u64(); wr(mut inst, ea, 8, inst.stack[sp + 1])?; pc += 1 }
+            0x3a | 0x3c => { sp -= 2; let ea = (inst.stack[sp] & 0xffff_ffff) + inst.m.code[pc].to_u64(); wr(mut inst, ea, 1, inst.stack[sp + 1])?; pc += 1 }
+            0x3b | 0x3d => { sp -= 2; let ea = (inst.stack[sp] & 0xffff_ffff) + inst.m.code[pc].to_u64(); wr(mut inst, ea, 2, inst.stack[sp + 1])?; pc += 1 }
+            0x3e => { sp -= 2; let ea = (inst.stack[sp] & 0xffff_ffff) + inst.m.code[pc].to_u64(); wr(mut inst, ea, 4, inst.stack[sp + 1])?; pc += 1 }
+            0x3f => { inst.stack[sp] = inst.mem.len() / PAGE; sp += 1 }
+            0x40 => {
+                let cur = inst.mem.len() / PAGE
+                let want = cur + (inst.stack[sp - 1] & 0xffff_ffff)
+                if want > inst.limits.max_pages || want > inst.m.mem_max { inst.stack[sp - 1] = 0xffff_ffff }
+                else { inst.mem.resize_u8(want * PAGE, 0); inst.stack[sp - 1] = cur }
+            }
+            0x41 => { inst.stack[sp] = inst.m.code[pc].to_u64(); sp += 1; pc += 1 }
+            0x42 => { inst.stack[sp] = inst.m.code[pc].to_u64() | (inst.m.code[pc + 1].to_u64() << 32); sp += 1; pc += 2 }
+            _ => {
+                let r = numeric(op, inst.stack[sp - 1], if sp >= 2 { inst.stack[sp - 2] } else { 0 })?
+                if is_binary(op) { sp -= 1 }
+                inst.stack[sp - 1] = r
+            }
+        }
+    }
+    result
+}
+
+priv fn is_binary(op: u32) -> bool {
+    (op >= 0x46 && op <= 0x4f) || (op >= 0x51 && op <= 0x5a) || (op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a)
+}
+
+@overflow(wrap)
+priv fn numeric(op: u32, b: u64, a: u64) -> u64 fails { Trap } {
+    // for unary ops the operand is `b` (top of stack); for binary ops a is below b
+    let a32 = a & 0xffff_ffff
+    let b32 = b & 0xffff_ffff
+    let sa = a32.to_u32().to_i32()
+    let sb = b32.to_u32().to_i32()
+    let sa64 = a.to_i64()
+    let sb64 = b.to_i64()
+    match op {
+        0x45 => bool_u(b32 == 0)
+        0x46 => bool_u(a32 == b32)
+        0x47 => bool_u(a32 != b32)
+        0x48 => bool_u(sa < sb)
+        0x49 => bool_u(a32 < b32)
+        0x4a => bool_u(sa > sb)
+        0x4b => bool_u(a32 > b32)
+        0x4c => bool_u(sa <= sb)
+        0x4d => bool_u(a32 <= b32)
+        0x4e => bool_u(sa >= sb)
+        0x4f => bool_u(a32 >= b32)
+        0x50 => bool_u(b == 0)
+        0x51 => bool_u(a == b)
+        0x52 => bool_u(a != b)
+        0x53 => bool_u(sa64 < sb64)
+        0x54 => bool_u(a < b)
+        0x55 => bool_u(sa64 > sb64)
+        0x56 => bool_u(a > b)
+        0x57 => bool_u(sa64 <= sb64)
+        0x58 => bool_u(a <= b)
+        0x59 => bool_u(sa64 >= sb64)
+        0x5a => bool_u(a >= b)
+        0x67 => std.u32.leading_zeros(b32.to_u32()).to_u64()
+        0x68 => std.u32.trailing_zeros(b32.to_u32()).to_u64()
+        0x69 => std.u32.popcount(b32.to_u32()).to_u64()
+        0x6a => (a32 + b32) & 0xffff_ffff
+        0x6b => (a32 - b32) & 0xffff_ffff
+        0x6c => (a32 * b32) & 0xffff_ffff
+        0x6d => {
+            if b32 == 0 { fail Trap.DivByZero }
+            if sa == -2147483648 && sb == -1 { fail Trap.IntegerOverflow }
+            (sa / sb).to_u32().to_u64()
+        }
+        0x6e => { if b32 == 0 { fail Trap.DivByZero }; a32 / b32 }
+        0x6f => {
+            if b32 == 0 { fail Trap.DivByZero }
+            if sb == -1 { 0 } else { (sa % sb).to_u32().to_u64() }
+        }
+        0x70 => { if b32 == 0 { fail Trap.DivByZero }; a32 % b32 }
+        0x71 => a32 & b32
+        0x72 => a32 | b32
+        0x73 => a32 ^ b32
+        0x74 => (a32 << (b32 & 31)) & 0xffff_ffff
+        0x75 => (sa >> (b32 & 31).to_i32()).to_u32().to_u64()
+        0x76 => a32 >> (b32 & 31)
+        0x77 => std.u32.rotate_left(a32.to_u32(), (b32 & 31).to_u32()).to_u64()
+        0x78 => std.u32.rotate_right(a32.to_u32(), (b32 & 31).to_u32()).to_u64()
+        0x79 => std.u64.leading_zeros(b)
+        0x7a => std.u64.trailing_zeros(b)
+        0x7b => std.u64.popcount(b)
+        0x7c => a + b
+        0x7d => a - b
+        0x7e => a * b
+        0x7f => {
+            if b == 0 { fail Trap.DivByZero }
+            if sa64 == -9223372036854775808 && sb64 == -1 { fail Trap.IntegerOverflow }
+            (sa64 / sb64).to_u64()
+        }
+        0x80 => { if b == 0 { fail Trap.DivByZero }; a / b }
+        0x81 => {
+            if b == 0 { fail Trap.DivByZero }
+            if sb64 == -1 { 0 } else { (sa64 % sb64).to_u64() }
+        }
+        0x82 => { if b == 0 { fail Trap.DivByZero }; a % b }
+        0x83 => a & b
+        0x84 => a | b
+        0x85 => a ^ b
+        0x86 => a << (b & 63)
+        0x87 => (sa64 >> (b & 63).to_i64()).to_u64()
+        0x88 => a >> (b & 63)
+        0x89 => std.u64.rotate_left(a, b & 63)
+        0x8a => std.u64.rotate_right(a, b & 63)
+        0xa7 => b32
+        0xac => sx(b32, 32)
+        0xad => b32
+        0xc0 => sx(b32, 8) & 0xffff_ffff
+        0xc1 => sx(b32, 16) & 0xffff_ffff
+        0xc2 => sx(b, 8)
+        0xc3 => sx(b, 16)
+        0xc4 => sx(b, 32)
+        _ => { fail Trap.Unsupported }
+    }
+}
+
+priv fn bool_u(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// Host (WASI preview 1) call. Args are on the stack top; returns new sp.
+priv fn host_call(mut inst: Instance, ci: u64, sp: u64) -> u64 fails { Trap } {
+    let imp = inst.m.imports[ci]
+    if imp.module != "wasi_snapshot_preview1" { fail Trap.Unsupported }
+    let np = inst.m.types[imp.ty.to_u64()].params.len()
+    let base = sp - np
+    let nm = imp.name
+    if nm == "proc_exit" {
+        inst.exit_code = (inst.stack[base] & 0xffff_ffff).to_u32().to_i32()
+        fail Trap.Exit
+    }
+    if nm == "fd_write" {
+        let fd = inst.stack[base] & 0xffff_ffff
+        let iovs = inst.stack[base + 1] & 0xffff_ffff
+        let n = inst.stack[base + 2] & 0xffff_ffff
+        let outp = inst.stack[base + 3] & 0xffff_ffff
+        let total: u64 = 0
+        if fd != 1 && fd != 2 { inst.stack[base] = 8; return base + 1 }
+        if n > 1024 { fail Trap.OutOfBounds }
+        charge(mut inst, n)?
+        for i in 0..n {
+            let ptr = rd(inst, iovs + i * 8, 4)?
+            let len = rd(inst, iovs + i * 8 + 4, 4)?
+            if ptr + len > inst.mem.len() { fail Trap.OutOfBounds }
+            if inst.out.len() + len > inst.limits.max_output { fail Trap.Output }
+            charge(mut inst, len / 16)?
+            if fd == 1 { inst.out.push_bytes(inst.mem[ptr..ptr + len]) }
+            total += len
+        }
+        wr(mut inst, outp, 4, total)?
+        inst.stack[base] = 0
+        return base + 1
+    }
+    if nm == "args_sizes_get" || nm == "environ_sizes_get" {
+        wr(mut inst, inst.stack[base] & 0xffff_ffff, 4, 0)?
+        wr(mut inst, inst.stack[base + 1] & 0xffff_ffff, 4, 0)?
+        inst.stack[base] = 0
+        return base + 1
+    }
+    if nm == "args_get" || nm == "environ_get" { inst.stack[base] = 0; return base + 1 }
+    if nm == "clock_time_get" {
+        wr(mut inst, inst.stack[base + 2] & 0xffff_ffff, 8, 0)?
+        inst.stack[base] = 0
+        return base + 1
+    }
+    if nm == "random_get" {
+        let p = inst.stack[base] & 0xffff_ffff
+        let n = inst.stack[base + 1] & 0xffff_ffff
+        if n > 1_048_576 { fail Trap.OutOfBounds }
+        charge(mut inst, n / 8)?
+        for i in 0..n {
+            inst.rng = inst.rng ^ (inst.rng << 13)
+            inst.rng = inst.rng ^ (inst.rng >> 7)
+            inst.rng = inst.rng ^ (inst.rng << 17)
+            wr(mut inst, p + i, 1, inst.rng)?
+        }
+        inst.stack[base] = 0
+        return base + 1
+    }
+    // unknown import: ENOSYS (52)
+    let nr = inst.m.types[imp.ty.to_u64()].results.len()
+    if nr > 0 { inst.stack[base] = 52; return base + 1 }
+    base
+}
+
+priv fn charge(mut inst: Instance, n: u64) fails { Trap } {
+    if inst.fuel < n { inst.fuel = 0; fail Trap.Fuel }
+    inst.fuel -= n
+}

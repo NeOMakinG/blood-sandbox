@@ -1,0 +1,12 @@
+namespace bsandbox
+
+pub fn main() needs { std.sys.Host } {
+    let a = std.os.args()
+    let path = if a.len() > 0 { a[0] } else { "" }
+    let fuel: u64 = 1_000_000_000
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read file"); return } }
+    let m = try { load(bytes)? } catch { _ => { std.sys.Stdio.eprintln("invalid module"); return } }
+    let inst = try { Instance.new(move m, move Limits { fuel: fuel, max_pages: 256, max_output: 1_048_576 })? } catch { _ => { std.sys.Stdio.eprintln("instantiate failed"); return } }
+    let r = try { inst.call("_start", [])? } catch { _ => 0 }
+    try { std.sys.Stdio.write_out(inst.out.view_of())? } catch { std.sys.IoError { .. } => {} }
+}
