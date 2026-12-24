@@ -1,3 +1,5 @@
 target/
 *.bin
 .blood/
+bench/corpus/probes/*.wasm
+bench/corpus/rs/target/

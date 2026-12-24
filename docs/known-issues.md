@@ -14,3 +14,5 @@
 - Load-time work is bounded by a budget (20M units), nesting by 1024 and `br_table` by 65536 targets; modules over them are `TooLarge`.
 - `proc_exit` codes are truncated to 8 bits by the CLI (a non-zero code that truncates to 0 reports 255).
 - The 20M-unit load budget can reject a valid module close to the 16 MiB file cap (about 12 MiB of ordinary code loads fine).
+- `call_indirect` accepts only a single `0x00` byte as table index. A padded LEB128 (`80 80 80 80 00`), which LLVM emits, is rejected as an invalid module. Every module in `bench/corpus` hits this. Not fixed yet (no feature work while the scope is under review).
+- Bulk memory, `fd_read`, floating point, `trunc_sat` and several `fd_*` WASI calls are unsupported; see `bench/corpus/RESULTS.md`.

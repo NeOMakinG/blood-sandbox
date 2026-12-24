@@ -1,0 +1,12 @@
+c_wc|c_wc.wasm||text.txt
+c_b64enc|c_b64.wasm||bin.dat
+c_b64dec|c_b64.wasm|-d|b64.txt
+c_hexdump|c_hexdump.wasm||bin.dat
+c_sortuniq|c_sortuniq.wasm||text.txt
+c_sha256|c_sha256.wasm||bin.dat
+rs_jsonpp|rs_jsonpp.wasm||doc.json
+rs_md2html|rs_md2html.wasm||doc.md
+rs_rgrep|rs_rgrep.wasm|ba[rz] id(\d+) value=\d+\.[05]|grep.txt
+rs_csvsum|rs_csvsum.wasm|2|data.csv
+rs_calc|rs_calc.wasm||expr.txt
+rs_sha2sum|rs_sha2sum.wasm||bin.dat
