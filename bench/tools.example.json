@@ -1,0 +1,90 @@
+{
+  "tools": {
+    "bsandbox": {
+      "exe": "./bsandbox",
+      "cmd": [
+        "./bsandbox",
+        "{wasm}",
+        "100000000000"
+      ],
+      "metered": true,
+      "version_cmd": [
+        "./bsandbox",
+        "--version"
+      ]
+    },
+    "wasm3": {
+      "exe": "./wasm3",
+      "cmd": [
+        "./wasm3",
+        "--func",
+        "_start",
+        "{wasm}"
+      ],
+      "version_cmd": [
+        "./wasm3",
+        "--version"
+      ]
+    },
+    "wamr-fast": {
+      "exe": "./iwasm-fast",
+      "cmd": [
+        "./iwasm-fast",
+        "--function",
+        "_start",
+        "{wasm}"
+      ]
+    },
+    "wamr-classic": {
+      "exe": "./iwasm-classic",
+      "cmd": [
+        "./iwasm-classic",
+        "--function",
+        "_start",
+        "{wasm}"
+      ]
+    },
+    "wasmtime": {
+      "exe": "./wasmtime",
+      "cmd": [
+        "./wasmtime",
+        "run",
+        "--invoke",
+        "_start",
+        "{wasm}"
+      ],
+      "version_cmd": [
+        "./wasmtime",
+        "--version"
+      ]
+    },
+    "wazero": {
+      "exe": "./wazero",
+      "cmd": [
+        "./wazero",
+        "run",
+        "{wasm}"
+      ],
+      "version_cmd": [
+        "./wazero",
+        "version"
+      ]
+    }
+  },
+  "workloads": [
+    {
+      "name": "nop",
+      "rounds": 40
+    },
+    {
+      "name": "loop",
+      "rounds": 5,
+      "expect_stdout": "ok"
+    },
+    {
+      "name": "fib",
+      "rounds": 9,
+      "expect_stdout": "832040"
+    }
+  ]
+}

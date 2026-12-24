@@ -211,7 +211,7 @@ priv fn read_blocktype(mut r: Reader, types: Vec<FuncType>) -> (Vec<u8>, Vec<u8>
     let b = r.data[r.pos]
     if b == 0x40 { r.pos += 1; return (Vec.new(), Vec.new()) }
     if b == VT_I32 || b == VT_I64 { r.pos += 1; return (Vec.new(), [b]) }
-    if b == VT_F32 || b == VT_F64 { fail LoadError.Unsupported }
+    if b == VT_F32 || b == VT_F64 || b == 0x7b || b == 0x70 || b == 0x6f { fail LoadError.Unsupported }
     let idx = r.sleb_n(33)?
     if idx < 0 || idx.to_u64() >= types.len() { fail LoadError.Malformed }
     let t = idx.to_u64()

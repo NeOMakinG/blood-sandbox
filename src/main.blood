@@ -7,6 +7,23 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("usage: bsandbox <file.wasm> [fuel]")
         return 2
     }
+    if a.len() >= 1 && a[0] == "--version" {
+        try { std.sys.Stdio.write_out(std.bytes.of_str("bsandbox 0.1.0-dev\n"))? } catch { _ => {} }
+        return 0
+    }
+    if a.len() >= 2 && a[0] == "--difftest" {
+        let rf = a.len() > 2 && a[2] == "--report-fuel"
+        let text = try { difftest(a[1], 50_000_000, rf)? } catch { _ => { std.sys.Stdio.eprintln("cannot read batch"); return 2 } }
+        let wrote = try { std.sys.Stdio.write_out(std.bytes.of_str(text))?; true } catch { _ => false }
+        if !wrote { return 2 }
+        return if text.contains("ERR ") { 3 } else { 0 }
+    }
+    if a.len() >= 3 && a[0] == "--spec" {
+        let text = try { run_spec(a[1], a[2], 2_000_000_000)? } catch { _ => { std.sys.Stdio.eprintln("spec runner failed"); return 2 } }
+        let wrote = try { std.sys.Stdio.write_out(std.bytes.of_str(text))?; true } catch { _ => false }
+        if !wrote { return 2 }
+        return if text.contains("protocol error") { 4 } else { 0 }
+    }
     let fuel: u64 = if a.len() > 1 { try { std.num.parse_u64(a[1])? } catch { _ => { std.sys.Stdio.eprintln("bad fuel"); return 2 } } } else { 1_000_000_000 }
     let bytes = try { std.sys.Fs.read(a[0])? } catch { _ => { std.sys.Stdio.eprintln("cannot read file"); return 2 } }
     let m = try { load(bytes)? } catch { _ => { std.sys.Stdio.eprintln("invalid module"); return 3 } }

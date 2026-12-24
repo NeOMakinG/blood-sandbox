@@ -5,9 +5,10 @@ pub const PAGE: u64 = 65536
 pub const STACK_SLOTS: u64 = 32768
 pub const MAX_DEPTH: u64 = 512
 
+@derive(Copy, Eq)
 pub enum Trap {
     Unreachable, OutOfBounds, DivByZero, IntegerOverflow, Fuel, CallStack, BadCall,
-    Exit, Output, Unsupported, NoExport
+    Exit, Output, Unsupported, NoExport, TableOob, NullElem, SigMismatch
 }
 
 /// Resource limits for one instance.
@@ -59,6 +60,41 @@ priv fn wr(mut inst: Instance, ea: u64, n: u64, v: u64) fails { Trap } {
 priv fn sx(v: u64, bits: u64) -> u64 {
     let sh = 64 - bits
     ((v << sh).to_i64() >> sh.to_i64()).to_u64()
+}
+
+/// Parameter value types of exported function `name`; empty if not an exported function.
+pub fn Instance.export_params(inst: Instance, name: str) -> Vec<u8> {
+    let nimp = inst.m.imports.len()
+    for e in inst.m.exports {
+        if e.kind == 0 && e.name == name && e.idx.to_u64() >= nimp {
+            return inst.m.types[inst.m.funcs[e.idx.to_u64() - nimp].ty.to_u64()].params.clone()
+        }
+    }
+    Vec.new()
+}
+
+/// Result value types (VT_I32 / VT_I64) of exported function `name`; empty if not an exported function.
+pub fn Instance.export_results(inst: Instance, name: str) -> Vec<u8> {
+    let nimp = inst.m.imports.len()
+    for e in inst.m.exports {
+        if e.kind == 0 && e.name == name && e.idx.to_u64() >= nimp {
+            return inst.m.types[inst.m.funcs[e.idx.to_u64() - nimp].ty.to_u64()].results.clone()
+        }
+    }
+    Vec.new()
+}
+
+/// Call exported function `name` and return every result (i32 results masked to 32 bits).
+pub fn Instance.call_all(mut inst: Instance, name: str, args: [u64]) -> Vec<u64> fails { Trap } {
+    inst.call(name, args)?
+    let fi: u64 = 0
+    for e in inst.m.exports { if e.kind == 0 && e.name == name { fi = e.idx.to_u64(); break } }
+    let ft = inst.m.types[inst.m.funcs[fi - inst.m.imports.len()].ty.to_u64()]
+    let out: Vec<u64> = Vec.new()
+    for i in 0..ft.results.len() {
+        out.push(if ft.results[i] == VT_I32 { inst.stack[i] & 0xffff_ffff } else { inst.stack[i] })
+    }
+    out
 }
 
 /// Call exported function `name` with raw args. Returns first result or 0.
@@ -156,12 +192,12 @@ priv fn run(mut inst: Instance, fi: u64, nargs: u64) -> u64 fails { Trap } {
                     sp -= 1
                     let ti = inst.m.code[pc].to_u64()
                     let idx = inst.stack[sp] & 0xffff_ffff
-                    if idx >= inst.m.table.len() { fail Trap.OutOfBounds }
+                    if idx >= inst.m.table.len() { fail Trap.TableOob }
                     let tf = inst.m.table[idx].to_u64()
-                    if tf == 0xffff_ffff { fail Trap.BadCall }
+                    if tf == 0xffff_ffff { fail Trap.NullElem }
                     let want = inst.m.types[ti]
                     let have = if tf < nimp { inst.m.types[inst.m.imports[tf].ty.to_u64()] } else { inst.m.types[inst.m.funcs[tf - nimp].ty.to_u64()] }
-                    if want.params != have.params || want.results != have.results { fail Trap.BadCall }
+                    if want.params != have.params || want.results != have.results { fail Trap.SigMismatch }
                     ci = tf
                 }
                 pc += 1

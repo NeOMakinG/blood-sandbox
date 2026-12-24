@@ -1,0 +1,68 @@
+/// Batch driver used by the differential fuzzer (`bench/fuzz/fuzz.js`): reads length-prefixed
+/// modules (u32 LE length + bytes), runs export `f` on three fixed argument pairs and prints one
+/// line per module: `M`/`U`/`L` for rejected modules, otherwise `ok <results> h<memhash> p<pages> g<a> g<b> g<c>`.
+namespace bsandbox
+
+priv fn trap_name(t: Trap) -> str {
+    match t {
+        .Unreachable => "unreachable",
+        .OutOfBounds => "oob",
+        .TableOob => "oob",
+        .NullElem => "badcall",
+        .SigMismatch => "badcall",
+        .DivByZero => "div0",
+        .IntegerOverflow => "ovf",
+        .BadCall => "badcall",
+        .Fuel => "fuel",
+        .CallStack => "stack",
+        _ => "other",
+    }
+}
+
+priv fn diff_one(move bytes: Vec<u8>, fuel: u64, report_fuel: bool) -> str {
+    let m = try { load(move bytes)? } catch {
+        LoadError.Malformed => { return "M" }
+        LoadError.Unsupported => { return "U" }
+        LoadError.TooLarge => { return "L" }
+    }
+    let inst = try { Instance.new(move m, move Limits { fuel: fuel, max_pages: 256, max_output: 4096 })? } catch { _ => { return "I" } }
+    let out = "ok"
+    let cases: Vec<(u64, u64)> = [(0u64, 0u64), (7u64, 0xffff_ffff_ffff_fffeu64), (0x8000_0000u64, 0x8000_0000_0000_0000u64)]
+    let fuel_hit = false
+    for c in cases {
+        let r = try { "${inst.call("f", [c.0, c.1])?}" } catch { t => { if t == Trap.Fuel { fuel_hit = true }; trap_name(t) } }
+        out.push(" ")
+        out.push(r)
+    }
+    let h: u64 = 0
+    for b in inst.mem { h = (h * 31 + b.to_u64()) % 1000003 }
+    out.push(" h${h} p${inst.mem.len() / PAGE}")
+    for i in 0..3 {
+        if i < inst.globals.len() {
+            let g = inst.globals[i]
+            out.push(" g${if i == 1 { g } else { g & 0xffff_ffff }}")
+        }
+    }
+    if fuel_hit { out.push(" fuel") }
+    if report_fuel { out.push(" fuel=${inst.fuel}") }
+    out
+}
+
+/// Run every module in the batch file at `path`; returns the output text.
+pub fn difftest(path: str, fuel: u64, report_fuel: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    let out = ""
+    let pos: u64 = 0
+    while pos < data.len() {
+        if pos + 4 > data.len() { out.push("ERR truncated header\n"); break }
+        let n = data[pos].to_u64() | (data[pos + 1].to_u64() << 8) | (data[pos + 2].to_u64() << 16) | (data[pos + 3].to_u64() << 24)
+        pos += 4
+        if pos + n > data.len() { out.push("ERR truncated module\n"); break }
+        let mod_bytes: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { mod_bytes.push(data[pos + i]) }
+        pos += n
+        out.push(diff_one(move mod_bytes, fuel, report_fuel))
+        out.push("\n")
+    }
+    out
+}

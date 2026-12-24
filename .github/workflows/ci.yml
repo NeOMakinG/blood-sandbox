@@ -1,0 +1,48 @@
+name: ci
+permissions:
+  contents: read
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install wabt 1.0.42 (pinned, checksum verified)
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then A=wabt-1.0.42-linux-x64.tar.gz; H=84895407a6bbb80e918f33b16b2fb2206021c150b6bc9ff6f761263a745ab131; else A=wabt-1.0.42-macos-arm64.tar.gz; H=3f654779b436c628db3ca4323c51538815f5fbc887a6d5f3bb1c18d36281e240; fi
+          curl -fsSLO "https://github.com/WebAssembly/wabt/releases/download/1.0.42/$A"
+          echo "$H  $A" | shasum -a 256 -c -
+          mkdir -p "$HOME/wabt" && tar xzf "$A" -C "$HOME/wabt" --strip-components=1
+          echo "$HOME/wabt/bin" >> "$GITHUB_PATH"
+      - name: Install Blood 0.0.22
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Unit tests
+        run: blood test
+      - name: Build release binary
+        run: blood build --release -o bsandbox
+      - name: Spec suite (integer subset)
+        run: |
+          git clone https://github.com/WebAssembly/testsuite /tmp/testsuite
+          git -C /tmp/testsuite checkout c4adde8
+          BSB=$PWD/bsandbox node bench/spec/run.js /tmp/testsuite /tmp/specout
+      - name: Differential fuzz vs V8 (fixed seeds)
+        run: |
+          cd bench/fuzz
+          for seed in 1 2 3; do BSB=$GITHUB_WORKSPACE/bsandbox node fuzz.js $seed 3000 exec; done
+          BSB=$GITHUB_WORKSPACE/bsandbox node fuzz.js 4 3000 junk
+          BSB=$GITHUB_WORKSPACE/bsandbox node fuzz.js 5 3000 mut

@@ -1,0 +1,6 @@
+{
+  "comment": "Floor for the full run against testsuite c4adde8 with wabt 1.0.42 (observed: 3419 pass, 257 modules loaded, 147 files). The run fails below these.",
+  "minFiles": 140,
+  "minPass": 3419,
+  "minModules": 250
+}

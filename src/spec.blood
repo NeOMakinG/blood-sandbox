@@ -1,0 +1,201 @@
+/// WebAssembly spec-suite runner. Reads a script produced by `bench/spec/run.js` (from wast2json output)
+/// and prints one `PASS|FAIL|SKIP <line> <detail>` line per command. Only i32/i64 values reach this runner;
+/// the driver emits `SK` lines for commands it cannot express.
+namespace bsandbox
+
+priv fn trap_matches(t: Trap, text: str) -> bool {
+    match t {
+        .DivByZero => text.contains("divide by zero"),
+        .IntegerOverflow => text.contains("integer overflow"),
+        .Unreachable => text.contains("unreachable"),
+        .OutOfBounds => text.contains("out of bounds memory access"),
+        .TableOob => text.contains("undefined element") || text.contains("out of bounds table access"),
+        .NullElem => text.contains("uninitialized element"),
+        .SigMismatch => text.contains("indirect call type mismatch"),
+        .CallStack => text.contains("exhausted"),
+        _ => false,
+    }
+}
+
+priv fn hexv(c: u8) -> u8 { if c >= 97 { c - 87 } else if c >= 65 { c - 55 } else { c - 48 } }
+
+priv fn is_hex(h: str) -> bool {
+    if h.len() % 2 != 0 { return false }
+    let i: u64 = 0
+    while i < h.len() {
+        let c = h.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn unhex(h: str) -> str {
+    let b: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i + 1 < h.len() { b.push(hexv(h.byte(i)) * 16 + hexv(h.byte(i + 1))); i += 2 }
+    try { std.text.from_utf8(b)? } catch { _ => "<invalid-utf8>" }
+}
+
+/// Parse "i32:<decimal>" / "i64:<decimal>"; returns (type byte, bits). Type byte 0 means malformed.
+priv fn parse_val(tok: str) -> (u8, u64) {
+    let parts = tok.split(":")
+    if parts.len() != 2 { return (0, 0) }
+    let t: u8 = if parts[0] == "i32" { VT_I32 } else if parts[0] == "i64" { VT_I64 } else { 0 }
+    if t == 0 { return (0, 0) }
+    let v = try { std.num.parse_u64(parts[1])? } catch { _ => { return (0, 0) } }
+    if t == VT_I32 && v > 0xffff_ffff { return (0, 0) }
+    (t, v)
+}
+
+priv fn parse_n(tok: str) -> (bool, u64) {
+    let v = try { std.num.parse_u64(tok)? } catch { _ => { return (false, 0) } }
+    (true, v)
+}
+
+priv fn empty_instance() -> Instance fails { LoadError } {
+    let m = load([0x00u8, 0x61, 0x73, 0x6d, 0x01, 0, 0, 0])?
+    Instance.new(move m, move Limits { fuel: 1, max_pages: 1, max_output: 1 })?
+}
+
+/// Run a script; `dir` is the directory holding the .wasm files. Returns the report text.
+/// Script records are tab-separated; every variable string (export names, aliases, diagnostics) is hex-encoded.
+///   M line file name | R line as-hex module-name-or-'-' | AI/AM line file text-hex
+///   AR/AT/AE/AC line module field-hex nargs args... then (AR: nexp expected...) or (AT/AE: text-hex)
+pub fn run_spec(script: str, dir: str, fuel: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, LoadError, std.Malformed } {
+    let text = std.sys.Fs.read_text(script)?
+    let out = ""
+    let insts: Vec<Instance> = Vec.new()
+    let alive: Vec<bool> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let reg: Vec<bool> = Vec.new()
+    let tainted: Vec<bool> = Vec.new()
+    for ln in text.lines() {
+        if ln.is_empty() { continue }
+        let f = ln.split("\t")
+        if f.len() < 3 { out.push("FAIL ? protocol error: short record\n"); continue }
+        let kind = f[0]
+        let line = f[1]
+        if (try { std.num.parse_u64(line)? } catch { _ => 0xffff_ffff_ffff_ffff }) == 0xffff_ffff_ffff_ffff { out.push("FAIL ? protocol error: bad line number\n"); continue }
+        let need: u64 = if kind == "SK" || kind == "SX" { 3 } else if kind == "M" || kind == "R" || kind == "AI" || kind == "AM" { 4 } else { 0 }
+        if need > 0 && f.len() != need { out.push("FAIL ${line} protocol error: expected ${need} fields, got ${f.len()}\n"); continue }
+        if (kind == "AI" || kind == "AM") && !is_hex(f[3]) { out.push("FAIL ${line} protocol error: bad hex\n"); continue }
+        if kind == "R" && !is_hex(f[2]) { out.push("FAIL ${line} protocol error: bad hex\n"); continue }
+        if (kind == "R" && unhex(f[2]) == "<invalid-utf8>") || ((kind == "AI" || kind == "AM") && unhex(f[3]) == "<invalid-utf8>") { out.push("FAIL ${line} protocol error: invalid utf-8\n"); continue }
+        if kind == "SK" { out.push("SKIP ${line} ${f[2]}\n"); continue }
+        if kind == "SX" {
+            out.push("SKIP ${line} ${f[2]} (not run; may mutate shared state)\n")
+            for i in 0..insts.len() { if reg[i] { tainted[i] = true } }
+            continue
+        }
+        if kind == "R" {
+            let mi: i64 = insts.len().to_i64() - 1
+            if f[3] == "-" && mi < 0 { out.push("FAIL ${line} protocol error: register with no module\n"); continue }
+            if f[3] != "-" {
+                mi = -1
+                for i in 0..names.len() { if names[i] == f[3] { mi = i.to_i64() } }
+                if mi < 0 { out.push("FAIL ${line} protocol error: register of unknown module ${f[3]}\n"); continue }
+            }
+            if mi >= 0 { reg[mi.to_u64()] = true }
+            out.push("REG ${line}\n")
+            continue
+        }
+        if kind == "M" {
+            let bytes = std.sys.Fs.read(std.path.join(dir, f[2]))?
+            let ok = true
+            let why = ""
+            let inst = try { Instance.new(move load(move bytes)?, move Limits { fuel: fuel, max_pages: 65536, max_output: 4096 })? } catch {
+                LoadError.Unsupported => { ok = false; why = "unsupported feature"; empty_instance()? }
+                LoadError.TooLarge => { ok = false; why = "implementation limit (TooLarge)"; empty_instance()? }
+                _ => { ok = false; why = "FAILED: valid module rejected"; empty_instance()? }
+            }
+            insts.push(move inst)
+            alive.push(ok)
+            names.push(if f.len() > 3 { f[3].clone() } else { "-".clone() })
+            reg.push(false)
+            tainted.push(false)
+            if ok { out.push("OK ${line} module\n") }
+            else {
+                if why.starts_with("FAILED") { out.push("FAIL ${line} ${why}\n") } else { out.push("SKIP ${line} module not loadable: ${why}\n") }
+                // a skipped module may have mutated shared state of earlier registered modules
+                for i in 0..insts.len() - 1 { if reg[i] { tainted[i] = true } }
+            }
+            continue
+        }
+        if kind == "AI" || kind == "AM" {
+            let bytes = std.sys.Fs.read(std.path.join(dir, f[2]))?
+            let verdict = try { load(move bytes)?; "accepted" } catch { LoadError.Unsupported => "unsupported", LoadError.TooLarge => "limit", LoadError.Malformed => "rejected" }
+            if verdict == "rejected" { out.push("PASS ${line} ${kind}\n") }
+            else if verdict == "unsupported" { out.push("SKIP ${line} ${kind} uses unsupported feature\n") }
+            else if verdict == "limit" { out.push("SKIP ${line} ${kind} rejected by implementation limit\n") }
+            else { out.push("FAIL ${line} ${kind} module was accepted: ${unhex(f[3])}\n") }
+            continue
+        }
+        if kind != "AR" && kind != "AT" && kind != "AE" && kind != "AC" { out.push("FAIL ${line} protocol error: unknown record ${kind}\n"); continue }
+        if f.len() < 5 { out.push("FAIL ${line} protocol error: short action\n"); continue }
+        let mi: i64 = -1
+        if f[2] == "-" { mi = insts.len().to_i64() - 1 } else { for i in 0..names.len() { if names[i] == f[2] { mi = i.to_i64() } } }
+        if mi < 0 { out.push("FAIL ${line} protocol error: unknown module ${f[2]}\n"); continue }
+        let m = mi.to_u64()
+        let (nok, nargs) = parse_n(f[4])
+        if !nok || nargs > 1000 || f.len() < 5 + nargs { out.push("FAIL ${line} protocol error: bad arg count\n"); continue }
+        if !is_hex(f[3]) { out.push("FAIL ${line} protocol error: bad hex field\n"); continue }
+        let args: Vec<u64> = Vec.new()
+        let atypes: Vec<u8> = Vec.new()
+        let bad = false
+        for i in 0..nargs { let (t, v) = parse_val(f[5 + i]); if t == 0 { bad = true }; args.push(v); atypes.push(t) }
+        let tail = 5 + nargs
+        if bad || (kind != "AC" && f.len() <= tail) || (kind == "AC" && f.len() != tail) || ((kind == "AT" || kind == "AE") && (f.len() != tail + 1 || !is_hex(f[tail]))) {
+            out.push("FAIL ${line} protocol error: bad value or wrong field count\n"); continue
+        }
+        if unhex(f[3]) == "<invalid-utf8>" || ((kind == "AT" || kind == "AE") && unhex(f[tail]) == "<invalid-utf8>") { out.push("FAIL ${line} protocol error: invalid utf-8 in field\n"); continue }
+        if kind == "AR" {
+            let (cok0, ne0) = parse_n(f[tail])
+            let badexp = !cok0 || f.len() != tail + 1 + ne0
+            if !badexp { for i in 0..ne0 { let (et0, _) = parse_val(f[tail + 1 + i]); if et0 == 0 { badexp = true } } }
+            if badexp { out.push("FAIL ${line} protocol error: bad expected values\n"); continue }
+        }
+        if !alive[m] { out.push("SKIP ${line} no live module\n"); continue }
+        if tainted[m] { out.push("SKIP ${line} depends on a skipped linked module\n"); continue }
+        let field = unhex(f[3])
+        let pts = insts[m].export_params(field.clone())
+        if pts.len() == nargs { for i in 0..nargs { if pts[i] != atypes[i] { bad = true } } } else if insts[m].export_results(field.clone()).len() == 0 && pts.len() == 0 { }
+        if bad { out.push("FAIL ${line} argument types do not match the export signature\n"); continue }
+        insts[m].fuel = fuel
+        let vals: Vec<u64> = Vec.new()
+        let ran = true
+        try { vals = insts[m].call_all(field.clone(), args.view_of())? } catch {
+            t => {
+                ran = false
+                if kind == "AT" || kind == "AE" {
+                    if t == Trap.NoExport { out.push("FAIL ${line} export '${field}' not found\n") }
+                    else if t == Trap.Unsupported { out.push("SKIP ${line} unsupported\n") }
+                    else if trap_matches(t, unhex(f[tail])) { out.push("PASS ${line} trap\n") }
+                    else { out.push("FAIL ${line} wrong trap, expected '${unhex(f[tail])}'\n") }
+                } else {
+                    out.push("FAIL ${line} unexpected trap\n")
+                }
+            }
+        }
+        if ran {
+            if kind == "AC" {
+                out.push("PASS ${line} action\n")
+            } else if kind == "AR" {
+                let (cok, ne) = parse_n(f[tail])
+                if !cok || f.len() != tail + 1 + ne { out.push("FAIL ${line} protocol error: bad expected count\n"); continue }
+                let rts = insts[m].export_results(field.clone())
+                let good = vals.len() == ne && rts.len() == ne
+                if good {
+                    for i in 0..ne {
+                        let (et, ev) = parse_val(f[tail + 1 + i])
+                        if et == 0 || et != rts[i] || vals[i] != ev { good = false }
+                    }
+                }
+                if good { out.push("PASS ${line} return\n") } else { out.push("FAIL ${line} wrong result\n") }
+            } else {
+                out.push("FAIL ${line} expected trap '${unhex(f[tail])}' but returned\n")
+            }
+        }
+    }
+    out
+}
