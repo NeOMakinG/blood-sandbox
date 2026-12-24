@@ -1,12 +1,22 @@
 namespace bsandbox
 
-pub fn main() needs { std.sys.Host } {
+/// Temporary CLI: `bsandbox <file.wasm> [fuel]`. Runs `_start`, prints captured stdout, exits with the guest status.
+pub fn main() -> u8 needs { std.sys.Host } {
     let a = std.os.args()
-    let path = if a.len() > 0 { a[0] } else { "" }
-    let fuel: u64 = 1_000_000_000
-    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read file"); return } }
-    let m = try { load(bytes)? } catch { _ => { std.sys.Stdio.eprintln("invalid module"); return } }
-    let inst = try { Instance.new(move m, move Limits { fuel: fuel, max_pages: 256, max_output: 1_048_576 })? } catch { _ => { std.sys.Stdio.eprintln("instantiate failed"); return } }
-    let r = try { inst.call("_start", [])? } catch { _ => 0 }
-    try { std.sys.Stdio.write_out(inst.out.view_of())? } catch { std.sys.IoError { .. } => {} }
+    if a.len() == 0 {
+        std.sys.Stdio.eprintln("usage: bsandbox <file.wasm> [fuel]")
+        return 2
+    }
+    let fuel: u64 = if a.len() > 1 { try { std.num.parse_u64(a[1])? } catch { _ => { std.sys.Stdio.eprintln("bad fuel"); return 2 } } } else { 1_000_000_000 }
+    let bytes = try { std.sys.Fs.read(a[0])? } catch { _ => { std.sys.Stdio.eprintln("cannot read file"); return 2 } }
+    let m = try { load(bytes)? } catch { _ => { std.sys.Stdio.eprintln("invalid module"); return 3 } }
+    let inst = try { Instance.new(move m, move Limits { fuel: fuel, max_pages: 256, max_output: 1_048_576 })? } catch { _ => { std.sys.Stdio.eprintln("instantiate failed"); return 3 } }
+    let code: u8 = 0
+    let r = try { inst.call("_start", [])? } catch {
+        Trap.Exit => { code = if inst.exit_code != 0 && (inst.exit_code & 255) == 0 { 255 } else { (inst.exit_code & 255).to_u8() }; 0 }
+        Trap.Fuel => { std.sys.Stdio.eprintln("trap: out of fuel"); code = 124; 0 }
+        _ => { std.sys.Stdio.eprintln("trap"); code = 134; 0 }
+    }
+    try { std.sys.Stdio.write_out(inst.out.view_of())? } catch { _ => {} }
+    code
 }

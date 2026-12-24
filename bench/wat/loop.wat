@@ -1,4 +1,5 @@
 (module
+  (memory (export "memory") 1)
   (func (export "_start")
     (local $i i32) (local $s i32)
     (loop $l

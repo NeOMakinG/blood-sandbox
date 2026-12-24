@@ -26,6 +26,8 @@ pub struct Module {
     table: Vec<u32>,
     code: Vec<u32>,
     has_mem: bool,
+    has_table: bool,
+    work: u64,
     mem_min: u64,
     mem_max: u64,
     start: i64,
@@ -42,40 +44,55 @@ priv fn Reader.byte(mut r: Reader) -> u8 fails { LoadError } {
     b
 }
 
-priv fn Reader.uleb(mut r: Reader) -> u64 fails { LoadError } {
+/// Unsigned LEB128 of at most `bits` bits, canonical-width checked per the spec.
+priv fn Reader.uleb_n(mut r: Reader, bits: u64) -> u64 fails { LoadError } {
+    let maxb = (bits + 6) / 7
     let result: u64 = 0
-    let shift: u64 = 0
     loop (i: u64 = 0) {
         let b = r.byte()?
-        if shift < 64 { result = result | ((b & 0x7f).to_u64() << shift) }
-        shift += 7
+        let low = (b & 0x7f).to_u64()
+        if i + 1 == maxb {
+            if (b & 0x80) != 0 { fail LoadError.Malformed }
+            let used = bits - 7 * (maxb - 1)
+            if used < 7 && (low >> used) != 0 { fail LoadError.Malformed }
+        }
+        result = result | (low << (7 * i))
         if (b & 0x80) == 0 { break result }
-        if i >= 9 { fail LoadError.Malformed }
         continue(i + 1)
     }
 }
 
-priv fn Reader.u32v(mut r: Reader) -> u32 fails { LoadError } {
-    let v = r.uleb()?
-    if v > 0xffff_ffff { fail LoadError.Malformed }
-    v.to_u32()
-}
+priv fn Reader.uleb(mut r: Reader) -> u64 fails { LoadError } { r.uleb_n(64)? }
 
-priv fn Reader.sleb(mut r: Reader) -> i64 fails { LoadError } {
+priv fn Reader.u32v(mut r: Reader) -> u32 fails { LoadError } { r.uleb_n(32)?.to_u32() }
+
+/// Signed LEB128 of at most `bits` bits (33 for block types, 32, 64), sign-extension checked.
+priv fn Reader.sleb_n(mut r: Reader, bits: u64) -> i64 fails { LoadError } {
+    let maxb = (bits + 6) / 7
     let result: u64 = 0
-    let shift: u64 = 0
     loop (i: u64 = 0) {
         let b = r.byte()?
-        if shift < 64 { result = result | ((b & 0x7f).to_u64() << shift) }
-        shift += 7
+        let low = (b & 0x7f).to_u64()
+        if i + 1 == maxb {
+            if (b & 0x80) != 0 { fail LoadError.Malformed }
+            let used = bits - 7 * (maxb - 1)
+            if used < 7 {
+                let top = low >> (used - 1)
+                let all = (1u64 << (8 - used)) - 1
+                if top != 0 && top != all { fail LoadError.Malformed }
+            }
+        }
+        result = result | (low << (7 * i))
         if (b & 0x80) == 0 {
-            if shift < 64 && (b & 0x40) != 0 { result = result | (0xffff_ffff_ffff_ffffu64 << shift) }
+            let sh = 7 * (i + 1)
+            if sh < 64 && (b & 0x40) != 0 { result = result | (0xffff_ffff_ffff_ffffu64 << sh) }
             break result.to_i64()
         }
-        if i >= 9 { fail LoadError.Malformed }
         continue(i + 1)
     }
 }
+
+priv fn Reader.sleb(mut r: Reader) -> i64 fails { LoadError } { r.sleb_n(64)? }
 
 priv fn Reader.name(mut r: Reader) -> str fails { LoadError } {
     let n = r.u32v()?.to_u64()
@@ -89,8 +106,8 @@ priv fn Reader.name(mut r: Reader) -> str fails { LoadError } {
 priv struct Ctl {
     kind: u8,
     height: u64,
-    nparams: u64,
-    nres: u64,
+    params: Vec<u8>,
+    results: Vec<u8>,
     start: u32,
     fixups: Vec<u32>,
     else_fix: i64,
@@ -100,43 +117,76 @@ priv struct Ctl {
 priv struct Fn {
     code: Vec<u32>,
     ctl: Vec<Ctl>,
-    h: u64,
+    ts: Vec<u8>,
     maxh: u64,
     nlocals: u64,
+    ltypes: Vec<u8>,
+    blk: u64,
+    cnt: u64,
+    work: u64,
 }
 
-priv fn Fn.push(mut f: Fn, n: u64) {
-    f.h += n
-    if f.h > f.maxh { f.maxh = f.h }
+/// Close the current fuel block and open a new one at the current code position.
+priv fn Fn.new_block(mut f: Fn) {
+    f.code[f.blk] = f.cnt.to_u32()
+    f.code.push(0x101)
+    f.blk = f.code.len()
+    f.code.push(0)
+    f.cnt = 0
 }
 
-priv fn Fn.pop(mut f: Fn, n: u64) fails { LoadError } {
-    let base = f.ctl[f.ctl.len() - 1].height
-    if f.h < base + n {
-        if f.ctl[f.ctl.len() - 1].dead { f.h = base } else { fail LoadError.Malformed }
-    } else {
-        f.h -= n
+priv fn Fn.finish_block(mut f: Fn) {
+    f.code[f.blk] = f.cnt.to_u32()
+}
+
+priv fn Fn.push_t(mut f: Fn, t: u8) fails { LoadError } {
+    if f.nlocals + f.ts.len() + 16 > STACK_SLOTS { fail LoadError.TooLarge }
+    f.ts.push(t)
+    if f.ts.len() > f.maxh { f.maxh = f.ts.len() }
+}
+
+/// Pop one operand, checking its type (`want` 0 = any). Below the block base in dead code the stack is polymorphic.
+priv fn Fn.pop_t(mut f: Fn, want: u8) -> u8 fails { LoadError } {
+    let c = f.ctl.len() - 1
+    let n = f.ts.len()
+    if n == f.ctl[c].height {
+        if f.ctl[c].dead { return want }
+        fail LoadError.Malformed
     }
+    let t = f.ts[n - 1]
+    f.ts.truncate(n - 1)
+    if want != 0 && t != 0 && t != want { fail LoadError.Malformed }
+    if t == 0 { want } else { t }
+}
+
+priv fn Fn.pop_vec(mut f: Fn, types: Vec<u8>) fails { LoadError } {
+    let n = types.len()
+    f.work += n + 1
+    for i in 0..n { f.pop_t(types[n - 1 - i])? }
+}
+
+priv fn Fn.push_vec(mut f: Fn, types: Vec<u8>) fails { LoadError } {
+    f.work += types.len() + 1
+    for t in types { f.push_t(t)? }
 }
 
 priv fn Fn.mark_dead(mut f: Fn) {
     let i = f.ctl.len() - 1
     f.ctl[i].dead = true
-    f.h = f.ctl[i].height
+    f.ts.truncate(f.ctl[i].height)
 }
 
-/// Branch target info for label depth `d`: (arity, absolute height from frame base).
-priv fn Fn.label(f: Fn, d: u64) -> (u64, u64, u64) fails { LoadError } {
+/// Branch label info for depth d: (ctl index, label types).
+priv fn Fn.label(f: Fn, d: u64) -> (u64, Vec<u8>) fails { LoadError } {
     if d >= f.ctl.len() { fail LoadError.Malformed }
     let c = f.ctl.len() - 1 - d
-    let arity = if f.ctl[c].kind == 1 { f.ctl[c].nparams } else { f.ctl[c].nres }
-    (c, arity, f.nlocals + f.ctl[c].height)
+    let types = if f.ctl[c].kind == 1 { f.ctl[c].params.clone() } else { f.ctl[c].results.clone() }
+    (c, types)
 }
 
-/// Emit a branch to label depth d. Loops resolve immediately, others record a fixup.
+/// Emit branch target words for label depth d. Loops resolve immediately, others record a fixup.
 priv fn Fn.emit_target(mut f: Fn, d: u64) fails { LoadError } {
-    let (c, arity, height) = f.label(d)?
-    if !f.ctl[f.ctl.len() - 1].dead && f.h < f.ctl[f.ctl.len() - 1].height + arity { fail LoadError.Malformed }
+    let (c, types) = f.label(d)?
     if f.ctl[c].kind == 1 {
         f.code.push(f.ctl[c].start)
     } else {
@@ -144,88 +194,150 @@ priv fn Fn.emit_target(mut f: Fn, d: u64) fails { LoadError } {
         f.ctl[c].fixups.push(at)
         f.code.push(0)
     }
-    f.code.push(arity.to_u32())
-    f.code.push(height.to_u32())
+    f.code.push(types.len().to_u32())
+    f.code.push((f.nlocals + f.ctl[c].height).to_u32())
+    f.cnt += types.len() / 16
 }
 
-priv fn read_blocktype(mut r: Reader, types: Vec<FuncType>) -> (u64, u64) fails { LoadError } {
+/// Check the block-end invariant: results on top, nothing else above the block base.
+priv fn Fn.check_end(mut f: Fn) fails { LoadError } {
+    let c = f.ctl.len() - 1
+    f.pop_vec(f.ctl[c].results.clone())?
+    if f.ts.len() != f.ctl[c].height { fail LoadError.Malformed }
+}
+
+priv fn read_blocktype(mut r: Reader, types: Vec<FuncType>) -> (Vec<u8>, Vec<u8>) fails { LoadError } {
     if r.pos >= r.data.len() { fail LoadError.Malformed }
     let b = r.data[r.pos]
-    if b == 0x40 { r.pos += 1; return (0, 0) }
-    if b == VT_I32 || b == VT_I64 { r.pos += 1; return (0, 1) }
+    if b == 0x40 { r.pos += 1; return (Vec.new(), Vec.new()) }
+    if b == VT_I32 || b == VT_I64 { r.pos += 1; return (Vec.new(), [b]) }
     if b == VT_F32 || b == VT_F64 { fail LoadError.Unsupported }
-    let idx = r.sleb()?
+    let idx = r.sleb_n(33)?
     if idx < 0 || idx.to_u64() >= types.len() { fail LoadError.Malformed }
     let t = idx.to_u64()
-    (types[t].params.len(), types[t].results.len())
+    (types[t].params.clone(), types[t].results.clone())
 }
 
-priv fn const_expr(mut r: Reader, globals: Vec<Global>, want: u8) -> u64 fails { LoadError } {
+priv fn const_expr(mut r: Reader, want: u8) -> u64 fails { LoadError } {
     let op = r.byte()?
     if (op == 0x41 && want != VT_I32) || (op == 0x42 && want != VT_I64) { fail LoadError.Malformed }
     let v: u64 = 0
-    if op == 0x41 { v = r.sleb()?.to_i32().to_u32().to_u64() }
-    else if op == 0x42 { v = r.sleb()?.to_u64() }
-    else { fail LoadError.Unsupported }
+    if op == 0x41 { v = r.sleb_n(32)?.to_i32().to_u32().to_u64() }
+    else if op == 0x42 { v = r.sleb_n(64)?.to_u64() }
+    else if op == 0x23 || op == 0x43 || op == 0x44 || op == 0x6a || op == 0x6b || op == 0x6c || op == 0x7c || op == 0x7d || op == 0x7e { fail LoadError.Unsupported }
+    else { fail LoadError.Malformed }
     let e = r.byte()?
-    if e != 0x0b { fail LoadError.Malformed }
+    if e != 0x0b { fail (if e >= 0x41 && e <= 0xc4 { LoadError.Unsupported } else { LoadError.Malformed }) }
     v
 }
 
 priv fn skip_limits_flag(mut r: Reader) -> (bool, u64, u64) fails { LoadError } {
     let flag = r.byte()?
     if flag > 1 { fail LoadError.Unsupported }
-    let mn = r.uleb()?
+    let mn = r.uleb_n(32)?
     let mx: u64 = 0xffff_ffff
     let has_max = (flag & 1) != 0
-    if has_max { mx = r.uleb()?; if mx < mn { fail LoadError.Malformed } }
+    if has_max { mx = r.uleb_n(32)?; if mx < mn { fail LoadError.Malformed } }
     (has_max, mn, mx)
+}
+
+/// Operand signature of a plain numeric op: (in1, in2, out); in2 == 0 means unary, out == 0 means not numeric.
+priv fn num_sig(op: u32) -> (u8, u8, u8) {
+    if op == 0x45 { return (VT_I32, 0, VT_I32) }
+    if op >= 0x46 && op <= 0x4f { return (VT_I32, VT_I32, VT_I32) }
+    if op == 0x50 { return (VT_I64, 0, VT_I32) }
+    if op >= 0x51 && op <= 0x5a { return (VT_I64, VT_I64, VT_I32) }
+    if op >= 0x67 && op <= 0x69 { return (VT_I32, 0, VT_I32) }
+    if op >= 0x6a && op <= 0x78 { return (VT_I32, VT_I32, VT_I32) }
+    if op >= 0x79 && op <= 0x7b { return (VT_I64, 0, VT_I64) }
+    if op >= 0x7c && op <= 0x8a { return (VT_I64, VT_I64, VT_I64) }
+    if op == 0xa7 { return (VT_I64, 0, VT_I32) }
+    if op == 0xac || op == 0xad { return (VT_I32, 0, VT_I64) }
+    if op == 0xc0 || op == 0xc1 { return (VT_I32, 0, VT_I32) }
+    if op >= 0xc2 && op <= 0xc4 { return (VT_I64, 0, VT_I64) }
+    (0, 0, 0)
+}
+
+/// Natural alignment (log2) of a load/store opcode.
+priv fn mem_align(op: u32) -> u64 {
+    if op == 0x28 || op == 0x34 || op == 0x35 || op == 0x36 || op == 0x3e { return 2 }
+    if op == 0x29 || op == 0x37 { return 3 }
+    if op == 0x2e || op == 0x2f || op == 0x32 || op == 0x33 || op == 0x3b || op == 0x3d { return 1 }
+    0
+}
+
+/// Charge load-time work; modules exceeding the budget are rejected as too large.
+priv fn charge_work(mut m: Module, n: u64) fails { LoadError } {
+    m.work += n
+    if m.work > 20_000_000 { fail LoadError.TooLarge }
 }
 
 priv fn compile_body(mut r: Reader, mut m: Module, k: u64) -> Func fails { LoadError } {
     let ty = m.funcs[k].ty
     let nimports = m.imports.len()
+    let ft_params = m.types[ty.to_u64()].params.clone()
+    let ft_res = m.types[ty.to_u64()].results.clone()
+    charge_work(mut m, ft_params.len() + ft_res.len() + 8)?
     let size = r.u32v()?.to_u64()
     let end = r.pos + size
     if end > r.data.len() { fail LoadError.Malformed }
-    let ft_params = m.types[ty.to_u64()].params.len()
-    let ft_res = m.types[ty.to_u64()].results.len()
-    let nlocals = ft_params
+    let ltypes: Vec<u8> = ft_params.clone()
     let ngroups = r.u32v()?
     for _ in 0..ngroups.to_u64() {
         let n = r.u32v()?.to_u64()
         let lt = r.byte()?
         if lt != VT_I32 && lt != VT_I64 { fail LoadError.Unsupported }
-        nlocals += n
-        if nlocals > 50000 { fail LoadError.TooLarge }
+        if ltypes.len() + n > 50000 { fail LoadError.TooLarge }
+        charge_work(mut m, n)?
+        for _ in 0..n { ltypes.push(lt) }
     }
-    let f = Fn { code: std.mem.take(mut m.code), ctl: Vec.new(), h: 0, maxh: 0, nlocals: nlocals }
+    let nlocals = ltypes.len()
+    let f = Fn { code: std.mem.take(mut m.code), ctl: Vec.new(), ts: Vec.new(), maxh: 0, nlocals: nlocals, ltypes: ltypes, blk: 0, cnt: 0, work: 0 }
     let entry = f.code.len().to_u32()
-    f.ctl.push(Ctl { kind: 3, height: 0, nparams: 0, nres: ft_res, start: 0, fixups: Vec.new(), else_fix: -1, dead: false })
+    f.code.push(0x101)
+    f.blk = f.code.len()
+    f.code.push(0)
+    f.ctl.push(Ctl { kind: 3, height: 0, params: Vec.new(), results: ft_res.clone(), start: 0, fixups: Vec.new(), else_fix: -1, dead: false })
     while f.ctl.len() > 0 {
         if r.pos >= end { fail LoadError.Malformed }
         let op = r.byte()?.to_u32()
-        if op == 0x00 { f.code.push(0x00); f.mark_dead() }
+        f.cnt += 1
+        f.work += 1
+        if m.work + f.work > 20_000_000 { fail LoadError.TooLarge }
+        let sig = num_sig(op)
+        if sig.2 != 0 {
+            if sig.1 != 0 { f.pop_t(sig.1)? }
+            f.pop_t(sig.0)?
+            f.push_t(sig.2)?
+            f.code.push(op)
+        }
+        else if op == 0x00 { f.code.push(0x00); f.mark_dead() }
         else if op == 0x01 { }
         else if op == 0x02 || op == 0x03 || op == 0x04 {
-            let (np, nr) = read_blocktype(mut r, m.types)?
-            if op == 0x04 { f.pop(1)? }
-            f.pop(np)?
-            let base = f.h
-            let c = Ctl { kind: (op - 2).to_u8(), height: base, nparams: np, nres: nr, start: f.code.len().to_u32(), fixups: Vec.new(), else_fix: -1, dead: false }
+            let (bp, br) = read_blocktype(mut r, m.types)?
+            if op == 0x04 { f.pop_t(VT_I32)? }
+            f.pop_vec(bp.clone())?
+            let base = f.ts.len()
+            let c = Ctl { kind: (op - 2).to_u8(), height: base, params: bp.clone(), results: br, start: 0, fixups: Vec.new(), else_fix: -1, dead: false }
+            if op == 0x03 {
+                f.new_block()
+                c.start = (f.blk - 1).to_u32()
+            }
             if op == 0x04 {
                 f.code.push(0x04)
                 c.else_fix = f.code.len().to_i64()
                 f.code.push(0)
             }
+            if f.ctl.len() >= 1024 { fail LoadError.TooLarge }
+            charge_work(mut m, bp.len() + c.results.len() + 4)?
             f.ctl.push(c)
-            f.push(np)
+            f.push_vec(bp)?
+            if op == 0x04 { f.new_block() }
         }
         else if op == 0x05 {
             let i = f.ctl.len() - 1
             if f.ctl[i].kind != 2 || f.ctl[i].else_fix < 0 { fail LoadError.Malformed }
-            if (!f.ctl[i].dead && f.h != f.ctl[i].height + f.ctl[i].nres) || (f.ctl[i].dead && f.h > f.ctl[i].height + f.ctl[i].nres) { fail LoadError.Malformed }
-            // end of then-branch: jump over else
+            f.check_end()?
             f.code.push(0x100)
             let at = f.code.len().to_u32()
             f.ctl[i].fixups.push(at)
@@ -233,116 +345,141 @@ priv fn compile_body(mut r: Reader, mut m: Module, k: u64) -> Func fails { LoadE
             let ef = f.ctl[i].else_fix
             f.code[ef.to_u64()] = f.code.len().to_u32()
             f.ctl[i].else_fix = -1
-            f.h = f.ctl[i].height + f.ctl[i].nparams
             f.ctl[i].dead = false
-            if f.h > f.maxh { f.maxh = f.h }
+            f.ts.truncate(f.ctl[i].height)
+            f.push_vec(f.ctl[i].params.clone())?
+            f.new_block()
         }
         else if op == 0x0b {
+            f.check_end()?
             let c = try { f.ctl.pop()? } catch { std.NotFound { .. } => fail LoadError.Malformed }
+            if c.kind == 2 && c.else_fix >= 0 && c.params != c.results { fail LoadError.Malformed }
             let here = f.code.len().to_u32()
-            if (!c.dead && f.h != c.height + c.nres) || (c.dead && f.h > c.height + c.nres) { fail LoadError.Malformed }
-            if c.kind == 2 && c.else_fix >= 0 && c.nparams != c.nres { fail LoadError.Malformed }
             if c.kind == 3 {
+                f.cnt += c.results.len() / 16
+                f.finish_block()
                 f.code.push(0x0f)
-                f.code.push(c.nres.to_u32())
+                f.code.push(c.results.len().to_u32())
             }
-            let tgt = if c.kind == 3 { here } else { here }
-            for fx in c.fixups { f.code[fx.to_u64()] = tgt }
+            for fx in c.fixups { f.code[fx.to_u64()] = here }
             if c.else_fix >= 0 { f.code[c.else_fix.to_u64()] = here }
-            f.h = c.height + c.nres
-            if f.h > f.maxh { f.maxh = f.h }
-            if c.kind == 3 {
-                // function end: fixups for branches to function label should target the return op
-                break
-            }
+            f.push_vec(c.results)?
+            if c.kind != 3 { f.new_block() }
         }
         else if op == 0x0c {
             let d = r.u32v()?.to_u64()
+            let (_, lt) = f.label(d)?
+            f.pop_vec(lt)?
             f.code.push(0x0c)
             f.emit_target(d)?
             f.mark_dead()
         }
         else if op == 0x0d {
             let d = r.u32v()?.to_u64()
-            f.pop(1)?
+            f.pop_t(VT_I32)?
+            let (_, lt) = f.label(d)?
+            f.pop_vec(lt.clone())?
+            f.push_vec(lt)?
             f.code.push(0x0d)
             f.emit_target(d)?
+            f.new_block()
         }
         else if op == 0x0e {
             let n = r.u32v()?.to_u64()
-            f.pop(1)?
+            if n > 65536 { fail LoadError.TooLarge }
+            f.pop_t(VT_I32)?
             f.code.push(0x0e)
             f.code.push(n.to_u32())
-            let ar: i64 = -1
-            for _ in 0..n + 1 {
+            let first: Vec<u8> = Vec.new()
+            for j in 0..n + 1 {
                 let d = r.u32v()?.to_u64()
-                let (_, a, _) = f.label(d)?
-                if ar >= 0 && ar.to_u64() != a { fail LoadError.Malformed }
-                ar = a.to_i64()
+                let (_, lt) = f.label(d)?
+                charge_work(mut m, lt.len() + 2)?
+                if j == 0 { first = lt.clone() } else if lt.len() != first.len() { fail LoadError.Malformed }
+                f.pop_vec(lt.clone())?
+                f.push_vec(lt)?
                 f.emit_target(d)?
             }
+            f.pop_vec(first)?
             f.mark_dead()
         }
         else if op == 0x0f {
-            if !f.ctl[f.ctl.len() - 1].dead && f.h < f.ctl[f.ctl.len() - 1].height + ft_res { fail LoadError.Malformed }
+            f.pop_vec(ft_res.clone())?
             f.code.push(0x0f)
-            f.code.push(ft_res.to_u32())
+            f.code.push(ft_res.len().to_u32())
+            f.cnt += ft_res.len() / 16
             f.mark_dead()
         }
         else if op == 0x10 {
             let fi = r.u32v()?.to_u64()
             let fty = call_type(m, fi, nimports)?
-            f.pop(m.types[fty].params.len())?
+            charge_work(mut m, m.types[fty].params.len() + m.types[fty].results.len() + 1)?
+            f.pop_vec(m.types[fty].params.clone())?
             f.code.push(0x10)
             f.code.push(fi.to_u32())
-            f.push(m.types[fty].results.len())
+            f.push_vec(m.types[fty].results.clone())?
         }
         else if op == 0x11 {
             let ti = r.u32v()?.to_u64()
-            if r.byte()? != 0 || m.table.len() == 0 { fail LoadError.Malformed }
+            if r.byte()? != 0 || !m.has_table { fail LoadError.Malformed }
             if ti >= m.types.len() { fail LoadError.Malformed }
-            f.pop(1)?
-            f.pop(m.types[ti].params.len())?
+            f.pop_t(VT_I32)?
+            f.pop_vec(m.types[ti].params.clone())?
             f.code.push(0x11)
             f.code.push(ti.to_u32())
-            f.push(m.types[ti].results.len())
+            f.push_vec(m.types[ti].results.clone())?
         }
-        else if op == 0x1a { f.pop(1)?; f.code.push(0x1a) }
-        else if op == 0x1b { f.pop(3)?; f.push(1); f.code.push(0x1b) }
-        else if op == 0x20 { let i = r.u32v()?; if i.to_u64() >= nlocals { fail LoadError.Malformed }; f.push(1); f.code.push(0x20); f.code.push(i) }
-        else if op == 0x21 { let i = r.u32v()?; if i.to_u64() >= nlocals { fail LoadError.Malformed }; f.pop(1)?; f.code.push(0x21); f.code.push(i) }
-        else if op == 0x22 { let i = r.u32v()?; if i.to_u64() >= nlocals { fail LoadError.Malformed }; f.pop(1)?; f.push(1); f.code.push(0x22); f.code.push(i) }
-        else if op == 0x23 { let i = r.u32v()?; if i.to_u64() >= m.globals.len() { fail LoadError.Malformed }; f.push(1); f.code.push(0x23); f.code.push(i) }
-        else if op == 0x24 { let i = r.u32v()?; if i.to_u64() >= m.globals.len() || !m.globals[i.to_u64()].mutable { fail LoadError.Malformed }; f.pop(1)?; f.code.push(0x24); f.code.push(i) }
+        else if op == 0x1a { f.pop_t(0)?; f.code.push(0x1a) }
+        else if op == 0x1b {
+            f.pop_t(VT_I32)?
+            let t1 = f.pop_t(0)?
+            let t2 = f.pop_t(t1)?
+            f.push_t(if t2 == 0 { t1 } else { t2 })?
+            f.code.push(0x1b)
+        }
+        else if op == 0x20 || op == 0x21 || op == 0x22 {
+            let i = r.u32v()?
+            if i.to_u64() >= nlocals { fail LoadError.Malformed }
+            let lt = f.ltypes[i.to_u64()]
+            if op == 0x20 { f.push_t(lt)? }
+            else if op == 0x21 { f.pop_t(lt)? }
+            else { f.pop_t(lt)?; f.push_t(lt)? }
+            f.code.push(op); f.code.push(i)
+        }
+        else if op == 0x23 || op == 0x24 {
+            let i = r.u32v()?
+            if i.to_u64() >= m.globals.len() { fail LoadError.Malformed }
+            let g = m.globals[i.to_u64()]
+            if op == 0x23 { f.push_t(g.ty)? } else {
+                if !g.mutable { fail LoadError.Malformed }
+                f.pop_t(g.ty)?
+            }
+            f.code.push(op); f.code.push(i)
+        }
         else if op == 0x2a || op == 0x2b || op == 0x38 || op == 0x39 { fail LoadError.Unsupported }
-        else if op >= 0x28 && op <= 0x35 {
+        else if op >= 0x28 && op <= 0x3e {
             if !m.has_mem { fail LoadError.Malformed }
-            r.uleb()?
+            let al = r.u32v()?.to_u64()
+            if al > mem_align(op) { fail LoadError.Malformed }
             let off = r.u32v()?
-            f.pop(1)?; f.push(1)
+            if op <= 0x35 {
+                f.pop_t(VT_I32)?
+                f.push_t(if op == 0x28 || (op >= 0x2c && op <= 0x2f) { VT_I32 } else { VT_I64 })?
+            } else {
+                f.pop_t(if op == 0x36 || op == 0x3a || op == 0x3b { VT_I32 } else { VT_I64 })?
+                f.pop_t(VT_I32)?
+            }
             f.code.push(op); f.code.push(off)
         }
-        else if op >= 0x36 && op <= 0x3e {
-            if !m.has_mem { fail LoadError.Malformed }
-            r.uleb()?
-            let off = r.u32v()?
-            f.pop(2)?
-            f.code.push(op); f.code.push(off)
-        }
-        else if op == 0x3f { if !m.has_mem || r.byte()? != 0 { fail LoadError.Malformed }; f.push(1); f.code.push(0x3f) }
-        else if op == 0x40 { if !m.has_mem || r.byte()? != 0 { fail LoadError.Malformed }; f.pop(1)?; f.push(1); f.code.push(0x40) }
-        else if op == 0x41 { let v = r.sleb()?; f.push(1); f.code.push(0x41); f.code.push(v.to_i32().to_u32()) }
-        else if op == 0x42 { let v = r.sleb()?.to_u64(); f.push(1); f.code.push(0x42); f.code.push((v & 0xffff_ffff).to_u32()); f.code.push((v >> 32).to_u32()) }
-        else if op == 0x45 || op == 0x50 || (op >= 0x67 && op <= 0x69) || (op >= 0x79 && op <= 0x7b) || op == 0xa7 || op == 0xac || op == 0xad || (op >= 0xc0 && op <= 0xc4) {
-            f.pop(1)?; f.push(1); f.code.push(op)
-        }
-        else if (op >= 0x46 && op <= 0x4f) || (op >= 0x51 && op <= 0x5a) || (op >= 0x6a && op <= 0x78) || (op >= 0x7c && op <= 0x8a) {
-            f.pop(2)?; f.push(1); f.code.push(op)
-        }
+        else if op == 0x3f { if !m.has_mem || r.byte()? != 0 { fail LoadError.Malformed }; f.push_t(VT_I32)?; f.code.push(0x3f) }
+        else if op == 0x40 { if !m.has_mem || r.byte()? != 0 { fail LoadError.Malformed }; f.pop_t(VT_I32)?; f.push_t(VT_I32)?; f.code.push(0x40) }
+        else if op == 0x41 { let v = r.sleb_n(32)?; f.push_t(VT_I32)?; f.code.push(0x41); f.code.push(v.to_i32().to_u32()) }
+        else if op == 0x42 { let v = r.sleb_n(64)?.to_u64(); f.push_t(VT_I64)?; f.code.push(0x42); f.code.push((v & 0xffff_ffff).to_u32()); f.code.push((v >> 32).to_u32()) }
         else { fail LoadError.Unsupported }
     }
     if r.pos != end { fail LoadError.Malformed }
     if nlocals + f.maxh + 16 > STACK_SLOTS { fail LoadError.TooLarge }
+    m.work += f.work
     m.code = std.mem.take(mut f.code)
     Func { ty: ty, nlocals: nlocals.to_u32(), entry: entry, max_stack: f.maxh.to_u32() }
 }
@@ -359,15 +496,17 @@ priv fn call_type(m: Module, fi: u64, nimports: u64) -> u64 fails { LoadError } 
 
 /// Decode and compile a wasm binary.
 pub fn load(move bytes: Vec<u8>) -> Module fails { LoadError } {
-    if bytes.len() < 8 || bytes.len() > 16_777_216 { fail LoadError.Malformed }
+    if bytes.len() > 16_777_216 { fail LoadError.TooLarge }
+    if bytes.len() < 8 { fail LoadError.Malformed }
     let r = Reader { data: bytes, pos: 0 }
     if r.data[0] != 0 || r.data[1] != 0x61 || r.data[2] != 0x73 || r.data[3] != 0x6d { fail LoadError.Malformed }
     if r.data[4] != 1 || r.data[5] != 0 || r.data[6] != 0 || r.data[7] != 0 { fail LoadError.Malformed }
     r.pos = 8
     let m = Module { types: Vec.new(), imports: Vec.new(), funcs: Vec.new(), globals: Vec.new(), exports: Vec.new(),
-        data: Vec.new(), table: Vec.new(), code: Vec.new(), has_mem: false, mem_min: 0, mem_max: 0, start: -1 }
+        data: Vec.new(), table: Vec.new(), code: Vec.new(), has_mem: false, has_table: false, work: 0, mem_min: 0, mem_max: 0, start: -1 }
     let ndefined: u64 = 0
     let last_rank: u64 = 0
+    let datacount: i64 = -1
     let seen: Vec<bool> = Vec.new()
     for _ in 0..16 { seen.push(false) }
     while !r.eof() {
@@ -389,8 +528,10 @@ pub fn load(move bytes: Vec<u8>) -> Module fails { LoadError } {
                 if r.byte()? != 0x60 { fail LoadError.Malformed }
                 let ft = FuncType { params: Vec.new(), results: Vec.new() }
                 let np = r.u32v()?.to_u64()
+                if np > 1000 { fail LoadError.TooLarge }
                 for _ in 0..np { let t = r.byte()?; if t != VT_I32 && t != VT_I64 { fail LoadError.Unsupported }; ft.params.push(t) }
                 let nr = r.u32v()?.to_u64()
+                if nr > 1000 { fail LoadError.TooLarge }
                 for _ in 0..nr { let t = r.byte()?; if t != VT_I32 && t != VT_I64 { fail LoadError.Unsupported }; ft.results.push(t) }
                 m.types.push(ft)
             }
@@ -417,6 +558,7 @@ pub fn load(move bytes: Vec<u8>) -> Module fails { LoadError } {
             if n > 1 { fail LoadError.Unsupported }
             for _ in 0..n {
                 if r.byte()? != 0x70 { fail LoadError.Unsupported }
+                m.has_table = true
                 let (_, mn, _) = skip_limits_flag(mut r)?
                 if mn > 1_000_000 { fail LoadError.TooLarge }
                 for _ in 0..mn { m.table.push(0xffff_ffff) }
@@ -428,7 +570,8 @@ pub fn load(move bytes: Vec<u8>) -> Module fails { LoadError } {
                 let (hm, mn, mx) = skip_limits_flag(mut r)?
                 m.has_mem = true
                 m.mem_min = mn
-                m.mem_max = if hm && mx < 65536 { mx } else { 65536 }
+                if hm && mx > 65536 { fail LoadError.Malformed }
+                m.mem_max = if hm { mx } else { 65536 }
                 if mn > 65536 { fail LoadError.Malformed }
             }
         } else if id == 6 {
@@ -438,7 +581,7 @@ pub fn load(move bytes: Vec<u8>) -> Module fails { LoadError } {
                 if t != VT_I32 && t != VT_I64 { fail LoadError.Unsupported }
                 let mt = r.byte()?
                 if mt > 1 { fail LoadError.Malformed }
-                let v = const_expr(mut r, m.globals, t)?
+                let v = const_expr(mut r, t)?
                 m.globals.push(Global { ty: t, mutable: mt == 1, init: v })
             }
         } else if id == 7 {
@@ -456,7 +599,8 @@ pub fn load(move bytes: Vec<u8>) -> Module fails { LoadError } {
             for _ in 0..n {
                 let flag = r.u32v()?
                 if flag != 0 { fail LoadError.Unsupported }
-                let off = const_expr(mut r, m.globals, VT_I32)?
+                let off = const_expr(mut r, VT_I32)?
+                if !m.has_table { fail LoadError.Malformed }
                 let cnt = r.u32v()?.to_u64()
                 if off > m.table.len() || cnt > m.table.len() - off { fail LoadError.Malformed }
                 for j in 0..cnt {
@@ -478,7 +622,8 @@ pub fn load(move bytes: Vec<u8>) -> Module fails { LoadError } {
             for _ in 0..n {
                 let flag = r.u32v()?
                 if flag != 0 { fail LoadError.Unsupported }
-                let off = const_expr(mut r, m.globals, VT_I32)?
+                let off = const_expr(mut r, VT_I32)?
+                if !m.has_mem { fail LoadError.Malformed }
                 let len = r.u32v()?.to_u64()
                 if r.pos + len > r.data.len() { fail LoadError.Malformed }
                 let b: Vec<u8> = Vec.with_capacity(len)
@@ -486,18 +631,25 @@ pub fn load(move bytes: Vec<u8>) -> Module fails { LoadError } {
                 r.pos += len
                 m.data.push(DataSeg { offset: off, bytes: b })
             }
-        } else if id == 0 || id == 12 {
+        } else if id == 12 {
+            datacount = r.u32v()?.to_i64()
+        } else if id == 0 {
+            r.name()?
+            if r.pos > end { fail LoadError.Malformed }
             r.pos = end
         } else {
             fail LoadError.Unsupported
         }
         if r.pos != end { fail LoadError.Malformed }
     }
+    if datacount >= 0 && datacount.to_u64() != m.data.len() { fail LoadError.Malformed }
     if m.funcs.len() > 0 && !seen[10] { fail LoadError.Malformed }
     let total = m.imports.len() + m.funcs.len()
+    let names: Set<str> = Set.new()
+    for e in m.exports { if !names.insert(e.name.clone()) { fail LoadError.Malformed } }
     for e in m.exports {
         if e.kind == 0 && e.idx.to_u64() >= total { fail LoadError.Malformed }
-        if e.kind == 1 && (e.idx != 0 || m.table.len() == 0) { fail LoadError.Malformed }
+        if e.kind == 1 && (e.idx != 0 || !m.has_table) { fail LoadError.Malformed }
         if e.kind == 2 && (e.idx != 0 || !m.has_mem) { fail LoadError.Malformed }
         if e.kind == 3 && e.idx.to_u64() >= m.globals.len() { fail LoadError.Malformed }
         if e.kind > 3 { fail LoadError.Malformed }

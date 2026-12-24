@@ -23,13 +23,13 @@ test "add returns sum" {
 
 test "div by zero traps" {
     let i = mk(1000)?
-    let ok = try { i.call("div", [1u64, 0u64])?; false } catch { _ => true }
+    let ok = try { i.call("div", [1u64, 0u64])?; false } catch { Trap.DivByZero => true, _ => false }
     assert ok
 }
 
 test "fuel exhaustion stops infinite loop" {
     let i = mk(500)?
-    let ok = try { i.call("spin", [])?; false } catch { _ => true }
+    let ok = try { i.call("spin", [])?; false } catch { Trap.Fuel => true, _ => false }
     assert ok
 }
 
@@ -76,4 +76,155 @@ test "export index out of range rejected" {
         0x07, 0x0a, 0x01, 0x06, 0x5f, 0x73, 0x74, 0x61, 0x72, 0x74, 0x00, 0x09, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b]
     let ok = try { load(bytes)?; false } catch { _ => true }
     assert ok
+}
+
+// helper: build a one-function module `[]->[i32]`-style from a body
+priv fn one_func(params: [u8], results: [u8], body: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0, 0, 0]
+    // type section
+    let ty: Vec<u8> = [0x01u8, 0x60, params.len().to_u8()]
+    for p in params { ty.push(p) }
+    ty.push(results.len().to_u8())
+    for r in results { ty.push(r) }
+    b.push(0x01); b.push(ty.len().to_u8())
+    for x in ty { b.push(x) }
+    b.push(0x03); b.push(0x02); b.push(0x01); b.push(0x00)
+    // export "f"
+    b.push(0x07); b.push(0x05); b.push(0x01); b.push(0x01); b.push(0x66); b.push(0x00); b.push(0x00)
+    // code: size, 0 local groups, body
+    b.push(0x0a); b.push((body.len() + 3).to_u8()); b.push(0x01); b.push((body.len() + 1).to_u8()); b.push(0x00)
+    for x in body { b.push(x) }
+    b
+}
+
+test "operand type mismatch rejected" {
+    // i32.const 1; i64.const 1; i32.add; end
+    let bytes = one_func([], [0x7fu8], [0x41u8, 0x01, 0x42, 0x01, 0x6a, 0x0b])
+    let ok = try { load(bytes)?; false } catch { _ => true }
+    assert ok
+}
+
+test "well-typed add accepted and runs" {
+    let bytes = one_func([], [0x7fu8], [0x41u8, 0x02, 0x41, 0x03, 0x6a, 0x0b])
+    let m = load(bytes)?
+    let i = Instance.new(move m, Limits { fuel: 100, max_pages: 1, max_output: 16 })?
+    let r = try { i.call("f", [])? } catch { _ => 999 }
+    assert r == 5
+}
+
+test "over-width i32 leb rejected" {
+    // i32.const encoded as 6 bytes
+    let bytes = one_func([], [0x7fu8], [0x41u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00, 0x0b])
+    let ok = try { load(bytes)?; false } catch { _ => true }
+    assert ok
+}
+
+test "straight-line code is metered" {
+    // 10 adds worth of instructions with fuel 5 must run out
+    let body: Vec<u8> = [0x41u8, 0x01]
+    for _ in 0..10 { body.push(0x41); body.push(0x01); body.push(0x6a) }
+    body.push(0x0b)
+    let bytes = one_func([], [0x7fu8], body.view_of())
+    let m = load(bytes)?
+    let i = Instance.new(move m, Limits { fuel: 5, max_pages: 1, max_output: 16 })?
+    let ok = try { i.call("f", [])?; false } catch { Trap.Fuel => true, _ => false }
+    assert ok
+}
+
+test "extra value at end rejected" {
+    let bytes = one_func([], [], [0x41u8, 0x01, 0x0b])
+    let ok = try { load(bytes)?; false } catch { _ => true }
+    assert ok
+}
+
+test "select in unreachable code accepted" {
+    let bytes = one_func([], [0x7fu8], [0x00u8, 0x1b, 0x45, 0x0b])
+    let m = load(bytes)?
+    assert m.funcs.len() == 1
+}
+
+test "duplicate export names rejected" {
+    let bytes: Vec<u8> = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0, 0, 0, 0x01, 0x04, 0x01, 0x60, 0, 0, 0x03, 0x03, 0x02, 0x00, 0x00,
+        0x07, 0x09, 0x02, 0x01, 0x66, 0x00, 0x00, 0x01, 0x66, 0x00, 0x01, 0x0a, 0x07, 0x02, 0x02, 0x00, 0x0b, 0x02, 0x00, 0x0b]
+    let ok = try { load(bytes)?; false } catch { _ => true }
+    assert ok
+}
+
+test "memory max above 65536 rejected" {
+    let bytes: Vec<u8> = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0, 0, 0, 0x05, 0x06, 0x01, 0x01, 0x01, 0x81, 0x80, 0x04]
+    let ok = try { load(bytes)?; false } catch { _ => true }
+    assert ok
+}
+
+test "custom section name overrun rejected" {
+    let bytes: Vec<u8> = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0, 0, 0, 0x00, 0x01, 0x05]
+    let ok = try { load(bytes)?; false } catch { _ => true }
+    assert ok
+}
+
+priv fn leb(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    loop (x: u64 = n) {
+        let b = (x & 0x7f).to_u8()
+        let rest = x >> 7
+        if rest == 0 { v.push(b); break }
+        v.push(b | 0x80)
+        continue(rest)
+    }
+    v
+}
+
+priv fn section(id: u8, payload: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = [id]
+    for b in leb(payload.len()) { v.push(b) }
+    for b in payload { v.push(b) }
+    v
+}
+
+priv fn hdr() -> Vec<u8> { [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0, 0, 0] }
+
+priv fn too_large(bytes: Vec<u8>) -> bool {
+    let b2 = bytes.clone()
+    try { load(move b2)?; false } catch { LoadError.TooLarge => true, _ => false }
+}
+
+test "huge result arity rejected as too large" {
+    // type [] -> [i32 x 2000]
+    let ty: Vec<u8> = [0x01u8, 0x60, 0x00]
+    for b in leb(2000) { ty.push(b) }
+    for _ in 0..2000 { ty.push(0x7f) }
+    let b = hdr()
+    for x in section(0x01, ty.view_of()) { b.push(x) }
+    assert too_large(b)
+}
+
+test "deep block nesting rejected as too large" {
+    let b = hdr()
+    for x in section(0x01, [0x01u8, 0x60, 0x00, 0x00]) { b.push(x) }
+    for x in section(0x03, [0x01u8, 0x00]) { b.push(x) }
+    let body: Vec<u8> = [0x00u8]
+    for _ in 0..3000 { body.push(0x02); body.push(0x40) }
+    for _ in 0..3000 { body.push(0x0b) }
+    body.push(0x0b)
+    let code: Vec<u8> = [0x01u8]
+    for x in leb(body.len()) { code.push(x) }
+    for x in body { code.push(x) }
+    for x in section(0x0a, code.view_of()) { b.push(x) }
+    assert too_large(b)
+}
+
+test "moderate block nesting accepted" {
+    let b = hdr()
+    for x in section(0x01, [0x01u8, 0x60, 0x00, 0x00]) { b.push(x) }
+    for x in section(0x03, [0x01u8, 0x00]) { b.push(x) }
+    let body: Vec<u8> = [0x00u8]
+    for _ in 0..500 { body.push(0x02); body.push(0x40) }
+    for _ in 0..500 { body.push(0x0b) }
+    body.push(0x0b)
+    let code: Vec<u8> = [0x01u8]
+    for x in leb(body.len()) { code.push(x) }
+    for x in body { code.push(x) }
+    for x in section(0x0a, code.view_of()) { b.push(x) }
+    let m = load(b)?
+    assert m.funcs.len() == 1
 }

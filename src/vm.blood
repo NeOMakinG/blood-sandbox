@@ -69,7 +69,10 @@ pub fn Instance.call(mut inst: Instance, name: str, args: [u64]) -> u64 fails { 
     inst.frames.clear()
     if args.len() > 64 { fail Trap.BadCall }
     for i in 0..args.len() { inst.stack[i] = args[i] }
-    run(mut inst, fi.to_u64(), args.len())?
+    let r = run(mut inst, fi.to_u64(), args.len())?
+    let nimp = inst.m.imports.len()
+    let ft = inst.m.types[inst.m.funcs[fi.to_u64() - nimp].ty.to_u64()]
+    if ft.results.len() > 0 && ft.results[0] == VT_I32 { r & 0xffff_ffff } else { r }
 }
 
 /// Run function `fi`; arguments already at stack[0..nargs]. Returns result 0 (or 0).
@@ -80,6 +83,7 @@ priv fn run(mut inst: Instance, fi: u64, nargs: u64) -> u64 fails { Trap } {
     if inst.m.types[f0.ty.to_u64()].params.len() != nargs { fail Trap.BadCall }
     let fp: u64 = 0
     let sp: u64 = f0.nlocals.to_u64()
+    charge(mut inst, sp / 16)?
     for i in nargs..sp { inst.stack[i] = 0 }
     let pc: u64 = f0.entry.to_u64()
     let depth: u64 = 0
@@ -95,10 +99,14 @@ priv fn run(mut inst: Instance, fi: u64, nargs: u64) -> u64 fails { Trap } {
                 sp -= 1
                 if (inst.stack[sp] & 0xffff_ffff) == 0 { pc = inst.m.code[pc].to_u64() } else { pc += 1 }
             }
+            0x101 => {
+                let n = inst.m.code[pc].to_u64()
+                if inst.fuel < n { inst.fuel = 0; fail Trap.Fuel }
+                inst.fuel -= n
+                pc += 1
+            }
             0x100 => { pc = inst.m.code[pc].to_u64() }
             0x0c => {
-                if inst.fuel == 0 { fail Trap.Fuel }
-                inst.fuel -= 1
                 let arity = inst.m.code[pc + 1].to_u64()
                 let h = fp + inst.m.code[pc + 2].to_u64()
                 if sp - arity != h { for i in 0..arity { inst.stack[h + i] = inst.stack[sp - arity + i] } }
@@ -108,8 +116,6 @@ priv fn run(mut inst: Instance, fi: u64, nargs: u64) -> u64 fails { Trap } {
             0x0d => {
                 sp -= 1
                 if (inst.stack[sp] & 0xffff_ffff) != 0 {
-                    if inst.fuel == 0 { fail Trap.Fuel }
-                    inst.fuel -= 1
                     let arity = inst.m.code[pc + 1].to_u64()
                     let h = fp + inst.m.code[pc + 2].to_u64()
                     if sp - arity != h { for i in 0..arity { inst.stack[h + i] = inst.stack[sp - arity + i] } }
@@ -123,8 +129,6 @@ priv fn run(mut inst: Instance, fi: u64, nargs: u64) -> u64 fails { Trap } {
                 let i = inst.stack[sp] & 0xffff_ffff
                 let k = if i < n { i } else { n }
                 let at = pc + 1 + k * 3
-                if inst.fuel == 0 { fail Trap.Fuel }
-                inst.fuel -= 1
                 let arity = inst.m.code[at + 1].to_u64()
                 let h = fp + inst.m.code[at + 2].to_u64()
                 if sp - arity != h { for j in 0..arity { inst.stack[h + j] = inst.stack[sp - arity + j] } }
@@ -164,8 +168,6 @@ priv fn run(mut inst: Instance, fi: u64, nargs: u64) -> u64 fails { Trap } {
                 if ci < nimp {
                     sp = host_call(mut inst, ci, sp)?
                 } else {
-                    if inst.fuel == 0 { fail Trap.Fuel }
-                    inst.fuel -= 1
                     let cf = inst.m.funcs[ci - nimp]
                     charge(mut inst, cf.nlocals.to_u64() / 16)?
                     let np = inst.m.types[cf.ty.to_u64()].params.len()
@@ -213,7 +215,10 @@ priv fn run(mut inst: Instance, fi: u64, nargs: u64) -> u64 fails { Trap } {
                 let cur = inst.mem.len() / PAGE
                 let want = cur + (inst.stack[sp - 1] & 0xffff_ffff)
                 if want > inst.limits.max_pages || want > inst.m.mem_max { inst.stack[sp - 1] = 0xffff_ffff }
-                else { inst.mem.resize_u8(want * PAGE, 0); inst.stack[sp - 1] = cur }
+                else {
+                    charge(mut inst, (want - cur) * 1024)?
+                    inst.mem.resize_u8(want * PAGE, 0); inst.stack[sp - 1] = cur
+                }
             }
             0x41 => { inst.stack[sp] = inst.m.code[pc].to_u64(); sp += 1; pc += 1 }
             0x42 => { inst.stack[sp] = inst.m.code[pc].to_u64() | (inst.m.code[pc + 1].to_u64() << 32); sp += 1; pc += 2 }
