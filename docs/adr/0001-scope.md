@@ -29,12 +29,12 @@ explicit capability model for WASI preview 1, shipped as three surfaces:
 
 | Axis | Claim | Incumbents |
 |---|---|---|
-| Binary size | CLI well under 1 MB | wasmtime ~15+ MB, wazero ~3+ MB; wasm3/WAMR are same order (we aim for parity) |
+| Binary size | CLI well under 1 MB | wasmtime ~15+ MB, wazero ~3+ MB; wasm3/WAMR are same order (we aim to stay in the same order; see BENCHMARKS) |
 | Cold start to first instruction | tens of microseconds in-process, ~1 ms process | wasmtime/wazero compile ahead of first instruction |
 | Per-instance memory | tens of KB plus declared linear memory | |
 | Capability model | one grant table, auditable in one file | WASI in wasmtime/wazero is broad; wasm3/WAMR need embedder code |
-| Deterministic replay | record host-call results, replay byte-identical | not offered by incumbents out of the box |
-| Agent surface | MCP tool with grants as arguments | none ship this |
+| Deterministic replay | record host-call results, replay byte-identical | Wasmtime has record/replay on `main` (`wasmtime run -R path=TRACE`, `wasmtime replay`; experimental, `rr` feature, not in the v52.0.x releases as of 2026-12-24); see the 2026-12-24 note |
+| Agent surface | MCP tool with grants as arguments | Several ship MCP servers over Wasm: microsoft/wassette (components on Wasmtime, per-component permission policy), hyper-mcp (Extism plugins, archived upstream, active fork). See the 2026-12-24 note |
 
 We do NOT claim raw throughput. An interpreter loses to wasmtime/wazero-compiler;
 the benchmark must show whether the loss is acceptable for sub-100 ms tool calls.
@@ -62,3 +62,23 @@ allow-list stub, Windows.
 Cold start, instance RSS, binary size, CoreMark / JSON parse / regex workloads,
 vs wasmtime, wazero, wasm3, WAMR. Interleaved, repeated, medians, receipts in
 `bench/receipts.json`, method in `BENCHMARKS.md`.
+
+## Note 2026-12-24: corrections to the differentiation table
+
+Two claims above were wrong when written and have been corrected in the table.
+
+- **Agent surface.** "None ship this" is false. microsoft/wassette (Rust, MIT, v0.8.1) serves WebAssembly
+  components over MCP on Wasmtime with a deny-by-default permission policy (filesystem, network hosts, env vars,
+  optional memory cap). Capsule (capsulerun/runtime) and hyper-mcp / Extism-based servers also exist. We do not claim
+  the idea is new.
+- **Deterministic replay.** Wasmtime has merged record/replay with CLI support (PR 15671, 2026-12-11) on `main`. It
+  records host/guest boundary crossings and replays host calls from the trace. It is experimental, gated by the `rr`
+  cargo feature, and was not in a stable release (v52.0.1) when checked. Ours has to be compared against it once
+  implemented; until then the replay claim is a goal, not a differentiator.
+
+Wassette runs Components; this project runs core modules (WASI preview 1 subset). They accept different workloads.
+
+Security position: Wasmtime is widely deployed and heavily tested and fuzzed. This interpreter is new, written in a
+young language, unaudited, and only differential-fuzzed against V8. Small size and a short code path are not a
+security argument by themselves. The README says so, and keeps the "do not run untrusted code" warning until the
+roadmap items for grants, spec coverage and review are done.
